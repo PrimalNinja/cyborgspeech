@@ -10,13 +10,14 @@
 #   SPEECH3.ROM (.sym, .lst), SAYDATA.ROM     the CPC's ROMs
 #   test/SPEECH3_C4ONLY.ROM          a test build that uses bank &C4 only (parts of 1.6 s)
 #   test/SPEECH3_DIAG.ROM            a diagnostic build: the border colour shows each stage
-#   SAY (.sym, .lst)                 the Next's dot command (its 8K, then v3data.bin)
+#   ../zxn/build/SAY (.sym, .lst)    the Next's dot command (its 8K, then v3data.bin)
 #   SPEECH3.DSK                      DEMO3.BAS
 #   v3test.bin (.sym)                the Z80 voice on its own (tools/v3check.py)
-# --check then runs tools/v3check.py, tools/sayrun.py and tools/cpc3run.py.
+# --check then runs tools/v3check.py, ../zxn/tools/sayrun.py and tools/cpc3run.py.
 import os, sys, subprocess, shutil
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, '..'))
+ZXN = os.path.abspath(os.path.join(ROOT, '..', 'zxn')); ZB = os.path.join(ZXN, 'build')    # <--- NEW: the Next's part
 B = os.path.join(ROOT, 'build'); GEN = os.path.join(B, 'gen'); SRC = os.path.join(ROOT, 'src')
 SJ = os.environ.get('SJASMPLUS') or shutil.which('sjasmplus') or '/home/claude/bin/sjasmplus'
 
@@ -45,14 +46,16 @@ asm('speech3.asm', SRC, ['-DC4ONLY', '--sym=' + os.path.join(B, 'test', 'SPEECH3
 asm('v3cpc.asm', SRC, ['-DDIAG', '--sym=' + os.path.join(GEN, 'v3cpc_diag.sym')])
 asm('speech3.asm', SRC, ['-DDIAG', '--sym=' + os.path.join(B, 'test', 'SPEECH3_DIAG.sym')])
 shutil.copyfile(os.path.join(GEN, 'v3data.bin'), os.path.join(B, 'SAYDATA.ROM'))
-asm('sayzxn.asm', SRC, ['--sym=' + os.path.join(B, 'SAY.sym'), '--lst=' + os.path.join(B, 'SAY.lst')])
+os.makedirs(ZB, exist_ok=True)    # <--- NEW
+asm('sayzxn.asm', os.path.join(ZXN, 'src'), ['--sym=' + os.path.join(ZB, 'SAY.sym'), '--lst=' + os.path.join(ZB, 'SAY.lst')])    # <--- CHANGED
 asm('v3test.asm', os.path.join(ROOT, 'test'), ['--sym=' + os.path.join(B, 'v3test.sym')])
 run(['node', os.path.join(HERE, 'mkdsk.js'), os.path.join(B, 'SPEECH3.DSK'),
      'DEMO3.BAS=' + os.path.join(ROOT, 'demo', 'DEMO3.BAS') + '@ascii'])
-for f in ('SPEECH3.ROM', 'SAYDATA.ROM', 'SAY', 'SPEECH3.DSK'):
+for f in ('SPEECH3.ROM', 'SAYDATA.ROM', 'SPEECH3.DSK'):    # <--- CHANGED
     print('build3: build/%s %d bytes' % (f, os.path.getsize(os.path.join(B, f))))
+print('build3: zxn/build/SAY %d bytes' % os.path.getsize(os.path.join(ZB, 'SAY')))    # <--- NEW
 if '--check' in sys.argv:
     run(['python3', os.path.join(HERE, 'v3check.py')])
-    run(['python3', os.path.join(HERE, 'sayrun.py')])
+    run(['python3', os.path.join(ZXN, 'tools', 'sayrun.py')])    # <--- CHANGED
     run(['python3', os.path.join(HERE, 'cpc3run.py')])
 print('build3: done')

@@ -8,7 +8,7 @@
 - **build3.py**: builds all of v3 from the source and checks it. `python3 tools/build3.py [--check]`
   - the tables (`v3model.py`) and the rules (`mkrules.js`)
   - the CPC's RAM part, twice, to find its moving bytes
-  - `SPEECH3.ROM`, `SAYDATA.ROM`, the Next's `SAY`, `SPEECH3.DSK` and `v3test.bin`
+  - `SPEECH3.ROM`, `SAYDATA.ROM`, `SPEECH3.DSK`, `v3test.bin`, and the Next's `../zxn/build/SAY`
   - the test builds `build/test/SPEECH3_C4ONLY.ROM` (bank &C4 only) and
     `build/test/SPEECH3_DIAG.ROM` (the border colour shows each stage: red started, yellow memory
     kept, green the codes made, blue making the voice, cyan playing, magenta memory back, white
@@ -21,8 +21,8 @@
 - **v3check.py**: runs `test/v3test.asm` (the text end and the voice, on their own) in a Z80
   emulator. It checks the codes and samples of each text against `nrl.js` and `v3model.py`, and
   counts the time a sample. `python3 tools/v3check.py ["text" ...]`
-- **sayrun.py**: runs the Next's `SAY` on a stand-in Next with NextZXOS and hears its DMA.
-  `python3 tools/sayrun.py [--wav=out.wav] [--mhz=3.5] ["text" ...]` (`-h n ...`, `-p ...` as
+- **sayrun.py** (in `../zxn/tools`): runs the Next's `SAY` on a stand-in Next with NextZXOS and hears its DMA.
+  `python3 zxn/tools/sayrun.py [--wav=out.wav] [--mhz=3.5] ["text" ...]` (`-h n ...`, `-p ...` as
   `.SAY` takes them)
 - **cpc3run.py**: runs `SPEECH3.ROM` (`|CY`, `|CYP`, `|PITCH`) on a stand-in 6128 and hears its AY writes; also its start-up memory test (`CPC3_EXTRA=KB`: 0, 64, ... 512).
   `python3 tools/cpc3run.py [--wav=out.wav] [--64k] ["text" ...]` (`-h n ...`: `|PITCH` first;

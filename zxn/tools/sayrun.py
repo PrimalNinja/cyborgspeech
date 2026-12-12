@@ -1,10 +1,10 @@
-# sayrun.py - runs the Next's dot command (build/SAY) on a stand-in ZX Spectrum Next with
+# sayrun.py - runs the Next's dot command (zxn/build/SAY) on a stand-in ZX Spectrum Next with
 # NextZXOS, and hears it: what its DMA would send to the DAC, sample by sample, at 7812.5 a second.
-# Checks that what is heard is tools/v3model.py's voice exactly (no gap, nothing late: the Z80 keeps
+# Checks that what is heard is cpc/tools/v3model.py's voice exactly (no gap, nothing late: the Z80 keeps
 # ahead of the DMA), and that the command left the machine as it found it.
 # (c) 2026 Cyborg Unicorn Pty Ltd - MIT License
 #
-#   python3 tools/sayrun.py [--wav=out.wav] [--mhz=28|3.5] ["text" ...]   (no text: three)
+#   python3 zxn/tools/sayrun.py [--wav=out.wav] [--mhz=28|3.5] ["text" ...]   (no text: three)
 #
 # The stand-in (the Python z80 package: pip install z80):
 #   - slots at entry: 0 a stand-in esxDOS ROM (rst 8, rst #10, rst #18 trap to here through
@@ -18,7 +18,7 @@
 import os, sys, wave
 import z80
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, '..', '..', 'cpc', 'tools'))    # <--- CHANGED: v3model.py is in cpc/tools
 import v3model as M
 
 ROOT = os.path.join(HERE, '..')

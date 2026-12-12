@@ -23,7 +23,7 @@ V3RING      equ     #A8
 V3P         equ     #AA
 RINGHI      equ     #A0             ; the DMA's ring, #A000-#A7FF
 RATE        equ     112             ; the DMA's prescaler: 875000 / 112 = 7812.5 a second
-            include "../build/gen/v3tab.inc"
+            include "../../cpc/build/gen/v3tab.inc"   ; <--- CHANGED: the shared files are under cpc/
 
 ; NREG r: NextReg r = A (through ports #243B / #253B; BC and A kept)
             macro   NREG r
@@ -477,9 +477,9 @@ sz_m_use:   db      "SAY text  (or -p phonemes;", 13, " -h Hz the pitch)", 13, 0
 sz_m_mem:   db      "No free 8K pages (IDE_BAN", "K" + #80
 sz_m_short: db      "SAY's tables are not all in i", "t" + #80
 
-            include "../src/v3core.asm"
-            include "../src/v3front.asm"
-            include "../build/gen/rules.inc"
+            include "../../cpc/src/v3core.asm"        ; <--- CHANGED
+            include "../../cpc/src/v3front.asm"       ; <--- CHANGED
+            include "../../cpc/build/gen/rules.inc"   ; <--- CHANGED
 
 ; ---- the variables ----
 sz_args:    dw      0
@@ -511,6 +511,6 @@ sz_stack:
 sz_end8k:
             assert  sz_end8k <= #4000
             ds      #4000 - $
-            incbin  "../build/gen/v3data.bin"
+            incbin  "../../cpc/build/gen/v3data.bin"  ; <--- CHANGED
 sz_file_end:
             savebin "../build/SAY", #2000, sz_file_end - #2000

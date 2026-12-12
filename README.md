@@ -7,7 +7,7 @@ Text to speech for the Amstrad CPC 6128 and the ZX Spectrum Next. The voice is m
 | Machine | Files | Played by |
 |---|---|---|
 | a CPC 6128 with a ROM board | `cpc/build/SPEECH3.ROM`, `cpc/build/SAYDATA.ROM` in the slot after it | the Z80: it makes the voice into the second 64K, then plays it on three AY channels |
-| a ZX Spectrum Next | `cpc/build/SAY` in `C:/DOT` | the DMA through the DAC, while the Z80 makes the next part |
+| a ZX Spectrum Next | `zxn/build/SAY` in `C:/DOT` | the DMA through the DAC, while the Z80 makes the next part |
 
 The design and the measurements: `cpc/docs/V3.md`. What the two machines play: `cpc/samples/v3z80`.
 
@@ -31,7 +31,7 @@ Put `cpc/build/SPEECH3.ROM` in a slot and `cpc/build/SAYDATA.ROM` in the slot af
 
 ## On the Next (SAY)
 
-Copy `cpc/build/SAY` to `C:/DOT` (it is one file: its 8K, then the voice's tables).
+Copy `zxn/build/SAY` to `C:/DOT` (it is one file: its 8K, then the voice's tables).
 
 ```
 .SAY Hello, I am your Spectrum Next.
@@ -49,18 +49,21 @@ Copy `cpc/build/SAY` to `C:/DOT` (it is one file: its 8K, then the voice's table
 python3 cpc/tools/build3.py [--check]
 ```
 
-It needs Python 3, Node and sjasmplus (on the PATH, or `SJASMPLUS=its path`). It makes the CPC's two ROMs, the two test builds in `cpc/build/test`, the Next's `SAY` and `SPEECH3.DSK`. `--check` then runs the checks, which need numpy, scipy and the `z80` package (`pip install z80`). Each tool is described in `cpc/tools/README.md`.
+It needs Python 3, Node and sjasmplus (on the PATH, or `SJASMPLUS=its path`). It makes the CPC's two ROMs, the two test builds in `cpc/build/test`, `SPEECH3.DSK`, and the Next's `zxn/build/SAY`. `--check` then runs the checks, which need numpy, scipy and the `z80` package (`pip install z80`). Each tool is described in `cpc/tools/README.md` and `zxn/tools/README.md`.
 
 | Folder | What is in it |
 |---|---|
-| `cpc/src` | `v3core.asm` (the voice), `v3front.asm` (text to codes), `v3vars.inc`, `speech3.asm` and `v3cpc.asm` (the CPC ROM), `sayzxn.asm` (the Next's SAY) |
+| `cpc/src` | `v3core.asm` (the voice), `v3front.asm` (text to codes), `v3vars.inc`, `speech3.asm` and `v3cpc.asm` (the CPC ROM) |
 | `cpc/tools` | the build, the rules compiler, the voice's model on the PC, the disc maker, the checks |
 | `cpc/assets` | `nrl_rules.json`, the NRL rules |
 | `cpc/demo` | `DEMO3.BAS` |
 | `cpc/test` | `v3test.asm` and `sentences.txt`, for the checks |
-| `cpc/build` | the ROMs, `SAY`, the disc, the listings and symbols; `gen` the tables and rules as built; `test` the two test builds |
+| `cpc/build` | the ROMs, the disc, the listings and symbols; `gen` the tables and rules as built; `test` the two test builds |
 | `cpc/samples` | `v3z80` what the two machines play; `v3` the voice as first made on the PC |
 | `cpc/docs` | `V3.md` |
+| `zxn/src` | `sayzxn.asm`, the Next's SAY (it takes the voice, the text end and the tables from `cpc`) |
+| `zxn/build` | `SAY`, its listing and symbols |
+| `zxn/tools` | `sayrun.py`, the check that runs `SAY` |
 
 ## The earlier R&D
 

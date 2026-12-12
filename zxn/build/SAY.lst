@@ -24,7 +24,7 @@
  23   0000              V3P         equ     #AA
  24   0000              RINGHI      equ     #A0             ; the DMA's ring, #A000-#A7FF
  25   0000              RATE        equ     112             ; the DMA's prescaler: 875000 / 112 = 7812.5 a second
- 26   0000                          include "../build/gen/v3tab.inc"
+ 26   0000                          include "../../cpc/build/gen/v3tab.inc"   ; <--- CHANGED: the shared files are under cpc/
 # file opened: v3tab.inc
   1+  0000              ; build/gen/v3tab.inc - made by tools/v3model.py: where things are in v3data.bin (pages from
   2+  0000              ; its start, which is at page V3D)
@@ -630,7 +630,7 @@
 478   23D2 20 69 6E 20
 478   23D6 69 F4
 479   23D8
-480   23D8                          include "../src/v3core.asm"
+480   23D8                          include "../../cpc/src/v3core.asm"        ; <--- CHANGED
 # file opened: v3core.asm
   1+  23D8              ; v3core.asm - CPC SPEECH v3: phoneme codes to samples, as tools/v3model.py makes them (exactly)
   2+  23D8              ; (c) 2026 Cyborg Unicorn Pty Ltd - MIT License
@@ -1296,7 +1296,7 @@
 523+  278F 00           v3_bc:      db      0               ; the beat's count (IXL)
 524+  2790
 # file closed: v3core.asm
-481   2790                          include "../src/v3front.asm"
+481   2790                          include "../../cpc/src/v3front.asm"       ; <--- CHANGED
 # file opened: v3front.asm
   1+  2790              ; v3front.asm - CPC SPEECH v3's text end: the text made ready and turned into phoneme codes
   2+  2790              ; with the NRL rules (core.asm, the same as the v1 ROMs'), the codes kept for src/v3core.asm.
@@ -2100,7 +2100,7 @@
 # file closed: core.asm
 102+  2C40
 # file closed: v3front.asm
-482   2C40                          include "../build/gen/rules.inc"
+482   2C40                          include "../../cpc/build/gen/rules.inc"   ; <--- CHANGED
 # file opened: rules.inc
   1+  2C40              ; build/gen/rules.inc - made by tools/mkrules.js (as tools/mkspeech.js makes it) from assets/nrl_rules.json (329 rules)
   2+  2C40              PH_WORD EQU 41
@@ -2941,7 +2941,7 @@
 511   3E1E              sz_end8k:
 512   3E1E                          assert  sz_end8k <= #4000
 513   3E1E 00 00 00...              ds      #4000 - $
-514   4000                          incbin  "../build/gen/v3data.bin"
+514   4000                          incbin  "../../cpc/build/gen/v3data.bin"  ; <--- CHANGED
 515   8000              sz_file_end:
 516   8000                          savebin "../build/SAY", #2000, sz_file_end - #2000
 517   8000
