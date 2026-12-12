@@ -1,0 +1,10 @@
+10 MODE 1:PRINT "CPC SPEECH":PRINT
+20 |SAY,"HELLO. I AM YOUR AMSTRAD, AND I CAN TALK."
+30 PRINT "Four bit, one channel:":|VOICE,0
+40 |SAY,"THIS IS MY FOUR BIT VOICE."
+50 PRINT "Eight bit, three channels:":|VOICE,1
+60 |SAY,"AND THIS IS MY BETTER VOICE."
+70 |SAYP,"HH EH L OW , W ER L D ."
+80 PRINT:PRINT "Type something to say (nothing to stop)"
+90 LINE INPUT "> ",a$:IF a$="" THEN END
+100 |SAY,a$:GOTO 90

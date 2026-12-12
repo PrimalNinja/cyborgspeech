@@ -1,0 +1,2948 @@
+# file opened: sayzxn.asm
+  1   0000              ; sayzxn.asm - CPC SPEECH v3 on the ZX Spectrum Next: the dot command SAY
+  2   0000              ;   .SAY text            say English text (any words: the NRL letter-to-sound rules)
+  3   0000              ;   .SAY -p HH EH L OW   say phonemes (ARPAbet names, spaces between; , and . are pauses)
+  4   0000              ;   .SAY -h n text       the pitch: n Hz (62-250; 108 when not given), then the text (or -p ...)
+  5   0000              ; CAPS SHIFT + SPACE stops it. It returns when it has finished speaking.
+  6   0000              ; (c) 2026 Cyborg Unicorn Pty Ltd - MIT License
+  7   0000              ;
+  8   0000              ; The voice is made as it is heard (src/v3core.asm: 7812.5 samples a second) and played by the
+  9   0000              ; DMA through the DAC (port #DF) from a 2K ring the DMA goes round by itself (875kHz / 112).
+ 10   0000              ;
+ 11   0000              ; The file SAY (in C:/DOT) is this 8K, then the voice's tables (build/gen/v3data.bin, 16K),
+ 12   0000              ; which this reads from its own file (M_GETHANDLE, F_READ: NextZXOS leaves it open after the 8K).
+ 13   0000              ; Memory: three 8K pages from NextZXOS's allocator (IDE_BANK through M_P3DOS, on BASIC's stack),
+ 14   0000              ; given back at the end. The rest runs on a stack in this 8K. While it speaks (interrupts off,
+ 15   0000              ; 28MHz) the pages are in slots 5-7:
+ 16   0000              ;   #A000-#A7FF the DMA's ring    #A800 the echo    #AD00 the text made ready
+ 17   0000              ;   #AE00-#AFFF the codes         #C000-#FFFF the tables (V3D #C0)
+ 18   0000              ; and slots 5-7, the CPU speed and NextReg 8 are put back as they were.
+ 19   0000
+ 20   0000                          device  ZXSPECTRUMNEXT
+ 21   0000              V3D         equ     #C0
+ 22   0000              V3RING      equ     #A8
+ 23   0000              V3P         equ     #AA
+ 24   0000              RINGHI      equ     #A0             ; the DMA's ring, #A000-#A7FF
+ 25   0000              RATE        equ     112             ; the DMA's prescaler: 875000 / 112 = 7812.5 a second
+ 26   0000                          include "../build/gen/v3tab.inc"
+# file opened: v3tab.inc
+  1+  0000              ; build/gen/v3tab.inc - made by tools/v3model.py: where things are in v3data.bin (pages from
+  2+  0000              ; its start, which is at page V3D)
+  3+  0000              V3_SIG EQU 19         ; (bytes) "S3DT", the format
+  4+  0000              V3_SEGIDX EQU 24      ; (bytes) each code's first segment: 45 words, offsets from the start
+  5+  0000              V3_ZERO EQU 4
+  6+  0000              V3_SINE EQU 4          ; + level (level 0 is the zero page)
+  7+  0000              V3_NL EQU 35          ; + level (1-15)
+  8+  0000              V3_NK EQU 50          ; + kind (1-7)
+  9+  0000              V3_E1 EQU 58          ; F1 at 0, F1 nasal at 128
+ 10+  0000              V3_E23 EQU 59         ; F2 at 0, F3 at 128
+ 11+  0000              V3_LADDER EQU 60
+ 12+  0000              V3_STEPS EQU 61
+ 13+  0000              V3_SIZE EQU 16384
+ 14+  0000              V3_FRAME EQU 80
+ 15+  0000              V3_ECHO EQU 12
+ 16+  0000              V3_SEGLEN EQU 14
+ 17+  0000
+# file closed: v3tab.inc
+ 27   0000
+ 28   0000              ; NREG r: NextReg r = A (through ports #243B / #253B; BC and A kept)
+ 29   0000                          macro   NREG r
+ 30   0000 ~                        push    bc
+ 31   0000 ~                        push    af
+ 32   0000 ~                        ld      bc, #243B
+ 33   0000 ~                        ld      a, r
+ 34   0000 ~                        out     (c), a
+ 35   0000 ~                        inc     b
+ 36   0000 ~                        pop     af
+ 37   0000 ~                        out     (c), a
+ 38   0000 ~                        pop     bc
+ 39   0000                          endm
+ 40   0000
+ 41   0000              ; a sample to the ring (HL' the next place): 0-255 for the DAC
+ 42   0000                          macro   V3_OUT
+ 43   0000 ~                        exx
+ 44   0000 ~                        xor     #80
+ 45   0000 ~                        ld      (hl), a
+ 46   0000 ~                        inc     hl
+ 47   0000 ~                        res     3, h            ; #A800 -> #A000
+ 48   0000 ~                        exx
+ 49   0000                          endm
+ 50   0000
+ 51   0000                          org     #2000
+ 52   2000              say:
+ 53   2000 22 83 38                 ld      (sz_args), hl
+ 54   2003 ED 73 85 38              ld      (sz_bsp), sp
+ 55   2007 FD 21 3A 5C              ld      iy, #5C3A
+ 56   200B CD E2 22                 call    sz_cmdline      ; the words into sz_text, the options taken
+ 57   200E 3A 9D 38                 ld      a, (sz_tlen)
+ 58   2011 B7                       or      a
+ 59   2012 20 08                    jr      nz, sz_have
+ 60   2014 21 72 23                 ld      hl, sz_m_use    ; nothing to say: how it is used
+ 61   2017 CD D2 22                 call    sz_print
+ 62   201A B7                       or      a
+ 63   201B C9                       ret
+ 64   201C              sz_have:
+ 65   201C 06 03                    ld      b, 3            ; three pages
+ 66   201E              sz_alloc:
+ 67   201E C5                       push    bc
+ 68   201F CD 7A 22                 call    sz_page
+ 69   2022 C1                       pop     bc
+ 70   2023 D2 B5 22                 jp      nc, sz_nomem
+ 71   2026 10 F6                    djnz    sz_alloc
+ 72   2028                          ; the tables: from this file, 1K at a time, into the second and third pages (at slot 7).
+ 73   2028                          ; From here the stack is in this 8K (BASIC's may be in slot 7)
+ 74   2028 31 1E 3E                 ld      sp, sz_stack
+ 75   202B CF                       rst     #08
+ 76   202C 8D                       db      #8D             ; M_GETHANDLE: A = this file's handle, after its first 8K
+ 77   202D 32 89 38                 ld      (sz_hdl), a
+ 78   2030 3E 01                    ld      a, 1
+ 79   2032 32 8E 38                 ld      (sz_pgi), a     ; page 1 first
+ 80   2035 11 00 E0                 ld      de, #E000
+ 81   2038 ED 53 8F 38              ld      (sz_dst), de
+ 82   203C 21 00 40                 ld      hl, V3_SIZE
+ 83   203F 22 91 38                 ld      (sz_left), hl
+ 84   2042              sz_rd:
+ 85   2042 2A 91 38                 ld      hl, (sz_left)
+ 86   2045 7C                       ld      a, h
+ 87   2046 B5                       or      l
+ 88   2047 28 7D                    jr      z, sz_rdone
+ 89   2049 01 00 04                 ld      bc, 1024
+ 90   204C B7                       or      a
+ 91   204D ED 42                    sbc     hl, bc
+ 92   204F 30 07                    jr      nc, sz_rd1
+ 93   2051 ED 4B 91 38              ld      bc, (sz_left)   ; the last, shorter
+ 94   2055 21 00 00                 ld      hl, 0
+ 95   2058              sz_rd1:
+ 96   2058 22 91 38                 ld      (sz_left), hl
+ 97   205B ED 43 93 38              ld      (sz_n), bc
+ 98   205F 3A 89 38                 ld      a, (sz_hdl)
+ 99   2062 21 BE 39                 ld      hl, sz_buf
+100   2065 CF                       rst     #08
+101   2066 9D                       db      #9D             ; F_READ: A = handle, HL = where, BC = how many
+102   2067 DA BA 22                 jp      c, sz_short
+103   206A 2A 93 38                 ld      hl, (sz_n)
+104   206D B7                       or      a
+105   206E ED 42                    sbc     hl, bc
+106   2070 C2 BA 22                 jp      nz, sz_short
+107   2073 F3                       di                      ; the page in slot 7 for the copy
+108   2074 3E 57                    ld      a, #57
+109   2076 CD 71 22                 call    sz_rdreg
+110   2079 32 9B 38                 ld      (sz_r57), a
+111   207C 3A 8E 38                 ld      a, (sz_pgi)
+112   207F 5F                       ld      e, a
+113   2080 16 00                    ld      d, 0
+114   2082 21 8B 38                 ld      hl, sz_pages
+115   2085 19                       add     hl, de
+116   2086 7E                       ld      a, (hl)
+117   2087                          NREG    #57
+117   2087 C5          >            push    bc
+117   2088 F5          >            push    af
+117   2089 01 3B 24    >            ld      bc, #243B
+117   208C 3E 57       >            ld      a, #57
+117   208E ED 79       >            out     (c), a
+117   2090 04          >            inc     b
+117   2091 F1          >            pop     af
+117   2092 ED 79       >            out     (c), a
+117   2094 C1          >            pop     bc
+118   2095 21 BE 39                 ld      hl, sz_buf
+119   2098 ED 5B 8F 38              ld      de, (sz_dst)
+120   209C ED 4B 93 38              ld      bc, (sz_n)
+121   20A0 ED B0                    ldir
+122   20A2 3A 9B 38                 ld      a, (sz_r57)
+123   20A5                          NREG    #57
+123   20A5 C5          >            push    bc
+123   20A6 F5          >            push    af
+123   20A7 01 3B 24    >            ld      bc, #243B
+123   20AA 3E 57       >            ld      a, #57
+123   20AC ED 79       >            out     (c), a
+123   20AE 04          >            inc     b
+123   20AF F1          >            pop     af
+123   20B0 ED 79       >            out     (c), a
+123   20B2 C1          >            pop     bc
+124   20B3 FB                       ei
+125   20B4 7A                       ld      a, d            ; past #FFFF: the next page
+126   20B5 B3                       or      e
+127   20B6 20 07                    jr      nz, sz_rd2
+128   20B8 21 8E 38                 ld      hl, sz_pgi
+129   20BB 34                       inc     (hl)
+130   20BC 11 00 E0                 ld      de, #E000
+131   20BF              sz_rd2:
+132   20BF ED 53 8F 38              ld      (sz_dst), de
+133   20C3 C3 42 20                 jp      sz_rd
+134   20C6              sz_rdone:
+135   20C6                          ; ---- speaking: our pages in slots 5-7, 28MHz, interrupts off ----
+136   20C6 F3                       di
+137   20C7 3E 07                    ld      a, #07
+138   20C9 CD 71 22                 call    sz_rdreg
+139   20CC 32 97 38                 ld      (sz_r07), a
+140   20CF 3E 08                    ld      a, #08
+141   20D1 CD 71 22                 call    sz_rdreg
+142   20D4 32 98 38                 ld      (sz_r08), a
+143   20D7 3E 55                    ld      a, #55
+144   20D9 CD 71 22                 call    sz_rdreg
+145   20DC 32 99 38                 ld      (sz_r55), a
+146   20DF 3E 56                    ld      a, #56
+147   20E1 CD 71 22                 call    sz_rdreg
+148   20E4 32 9A 38                 ld      (sz_r56), a
+149   20E7 3E 57                    ld      a, #57
+150   20E9 CD 71 22                 call    sz_rdreg
+151   20EC 32 9B 38                 ld      (sz_r57), a
+152   20EF 3A 8B 38                 ld      a, (sz_pages)
+153   20F2                          NREG    #55
+153   20F2 C5          >            push    bc
+153   20F3 F5          >            push    af
+153   20F4 01 3B 24    >            ld      bc, #243B
+153   20F7 3E 55       >            ld      a, #55
+153   20F9 ED 79       >            out     (c), a
+153   20FB 04          >            inc     b
+153   20FC F1          >            pop     af
+153   20FD ED 79       >            out     (c), a
+153   20FF C1          >            pop     bc
+154   2100 3A 8C 38                 ld      a, (sz_pages + 1)
+155   2103                          NREG    #56
+155   2103 C5          >            push    bc
+155   2104 F5          >            push    af
+155   2105 01 3B 24    >            ld      bc, #243B
+155   2108 3E 56       >            ld      a, #56
+155   210A ED 79       >            out     (c), a
+155   210C 04          >            inc     b
+155   210D F1          >            pop     af
+155   210E ED 79       >            out     (c), a
+155   2110 C1          >            pop     bc
+156   2111 3A 8D 38                 ld      a, (sz_pages + 2)
+157   2114                          NREG    #57
+157   2114 C5          >            push    bc
+157   2115 F5          >            push    af
+157   2116 01 3B 24    >            ld      bc, #243B
+157   2119 3E 57       >            ld      a, #57
+157   211B ED 79       >            out     (c), a
+157   211D 04          >            inc     b
+157   211E F1          >            pop     af
+157   211F ED 79       >            out     (c), a
+157   2121 C1          >            pop     bc
+158   2122 3E 03                    ld      a, 3            ; 28MHz
+159   2124                          NREG    #07
+159   2124 C5          >            push    bc
+159   2125 F5          >            push    af
+159   2126 01 3B 24    >            ld      bc, #243B
+159   2129 3E 07       >            ld      a, #07
+159   212B ED 79       >            out     (c), a
+159   212D 04          >            inc     b
+159   212E F1          >            pop     af
+159   212F ED 79       >            out     (c), a
+159   2131 C1          >            pop     bc
+160   2132 3A 98 38                 ld      a, (sz_r08)
+161   2135 F6 08                    or      #08             ; the DACs on
+162   2137                          NREG    #08
+162   2137 C5          >            push    bc
+162   2138 F5          >            push    af
+162   2139 01 3B 24    >            ld      bc, #243B
+162   213C 3E 08       >            ld      a, #08
+162   213E ED 79       >            out     (c), a
+162   2140 04          >            inc     b
+162   2141 F1          >            pop     af
+162   2142 ED 79       >            out     (c), a
+162   2144 C1          >            pop     bc
+163   2145 21 00 A0                 ld      hl, RINGHI * 256    ; the ring: silence
+164   2148 11 01 A0                 ld      de, RINGHI * 256 + 1
+165   214B 01 FF 07                 ld      bc, 2047
+166   214E 36 80                    ld      (hl), 128
+167   2150 ED B0                    ldir
+168   2152 21 23 22                 ld      hl, sz_dma      ; the DMA going round it
+169   2155 06 11                    ld      b, sz_dmae - sz_dma
+170   2157 0E 6B                    ld      c, #6B
+171   2159 ED B3                    otir
+172   215B                          ; the text to codes
+173   215B FD 21 A3 38              ld      iy, sz_vars
+174   215F FD 36 00 AA              ld      (iy+V_P), V3P
+175   2163 DD 21 9E 38              ld      ix, sz_desc
+176   2167 3A 9C 38                 ld      a, (sz_mode)
+177   216A B7                       or      a
+178   216B 20 05                    jr      nz, sz_ph
+179   216D CD 90 27                 call    v3_text
+180   2170 18 03                    jr      sz_coded
+181   2172              sz_ph:
+182   2172 CD 96 27                 call    v3_phon
+183   2175              sz_coded:
+184   2175 21 00 AE                 ld      hl, (V3P + 4) * 256
+185   2178 CD D8 23                 call    v3_start
+186   217B CD 34 22                 call    sz_pos          ; the first sample a little ahead of the DMA
+187   217E 11 40 00                 ld      de, 64
+188   2181 19                       add     hl, de
+189   2182 7C                       ld      a, h
+190   2183 E6 07                    and     7
+191   2185 F6 A0                    or      RINGHI
+192   2187 67                       ld      h, a
+193   2188 D9                       exx                     ; HL': where the samples go
+194   2189 21 00 00                 ld      hl, 0
+195   218C 22 95 38                 ld      (sz_quiet), hl
+196   218F              sz_frame:
+197   218F CD 4D 22                 call    sz_room         ; room for a frame (80 samples) behind where the DMA reads
+198   2192 CD 64 22                 call    sz_brk
+199   2195 28 05                    jr      z, sz_end
+200   2197 CD 4D 25                 call    v3_frame
+201   219A 30 F3                    jr      nc, sz_frame
+202   219C              sz_end:
+203   219C                          ; then silence, until all of it has been played (the whole ring silent)
+204   219C CD 4D 22                 call    sz_room
+205   219F D9                       exx
+206   21A0 06 50                    ld      b, V3_FRAME
+207   21A2              sz_q:
+208   21A2 36 80                    ld      (hl), 128
+209   21A4 23                       inc     hl
+210   21A5 CB 9C                    res     3, h
+211   21A7 10 F9                    djnz    sz_q
+212   21A9 D9                       exx
+213   21AA 2A 95 38                 ld      hl, (sz_quiet)
+214   21AD 11 50 00                 ld      de, V3_FRAME
+215   21B0 19                       add     hl, de
+216   21B1 22 95 38                 ld      (sz_quiet), hl
+217   21B4 11 00 08                 ld      de, 2048
+218   21B7 B7                       or      a
+219   21B8 ED 52                    sbc     hl, de
+220   21BA 38 E0                    jr      c, sz_end
+221   21BC 3E 83                    ld      a, #83          ; the DMA off
+222   21BE D3 6B                    out     (#6B), a
+223   21C0 3A 98 38                 ld      a, (sz_r08)     ; all as it was
+224   21C3                          NREG    #08
+224   21C3 C5          >            push    bc
+224   21C4 F5          >            push    af
+224   21C5 01 3B 24    >            ld      bc, #243B
+224   21C8 3E 08       >            ld      a, #08
+224   21CA ED 79       >            out     (c), a
+224   21CC 04          >            inc     b
+224   21CD F1          >            pop     af
+224   21CE ED 79       >            out     (c), a
+224   21D0 C1          >            pop     bc
+225   21D1 3A 97 38                 ld      a, (sz_r07)
+226   21D4                          NREG    #07
+226   21D4 C5          >            push    bc
+226   21D5 F5          >            push    af
+226   21D6 01 3B 24    >            ld      bc, #243B
+226   21D9 3E 07       >            ld      a, #07
+226   21DB ED 79       >            out     (c), a
+226   21DD 04          >            inc     b
+226   21DE F1          >            pop     af
+226   21DF ED 79       >            out     (c), a
+226   21E1 C1          >            pop     bc
+227   21E2 3A 99 38                 ld      a, (sz_r55)
+228   21E5                          NREG    #55
+228   21E5 C5          >            push    bc
+228   21E6 F5          >            push    af
+228   21E7 01 3B 24    >            ld      bc, #243B
+228   21EA 3E 55       >            ld      a, #55
+228   21EC ED 79       >            out     (c), a
+228   21EE 04          >            inc     b
+228   21EF F1          >            pop     af
+228   21F0 ED 79       >            out     (c), a
+228   21F2 C1          >            pop     bc
+229   21F3 3A 9A 38                 ld      a, (sz_r56)
+230   21F6                          NREG    #56
+230   21F6 C5          >            push    bc
+230   21F7 F5          >            push    af
+230   21F8 01 3B 24    >            ld      bc, #243B
+230   21FB 3E 56       >            ld      a, #56
+230   21FD ED 79       >            out     (c), a
+230   21FF 04          >            inc     b
+230   2200 F1          >            pop     af
+230   2201 ED 79       >            out     (c), a
+230   2203 C1          >            pop     bc
+231   2204 3A 9B 38                 ld      a, (sz_r57)
+232   2207                          NREG    #57
+232   2207 C5          >            push    bc
+232   2208 F5          >            push    af
+232   2209 01 3B 24    >            ld      bc, #243B
+232   220C 3E 57       >            ld      a, #57
+232   220E ED 79       >            out     (c), a
+232   2210 04          >            inc     b
+232   2211 F1          >            pop     af
+232   2212 ED 79       >            out     (c), a
+232   2214 C1          >            pop     bc
+233   2215 ED 7B 85 38              ld      sp, (sz_bsp)
+234   2219 FD 21 3A 5C              ld      iy, #5C3A
+235   221D FB                       ei
+236   221E CD 97 22                 call    sz_freeall
+237   2221 B7                       or      a
+238   2222 C9                       ret
+239   2223
+240   2223              sz_dma:
+241   2223 83                       db      #83                         ; off
+242   2224 7D 00 A0 00              db      #7D, #00, RINGHI, #00, #08  ; WR0: A to B, from the ring, 2048 bytes
+242   2228 08
+243   2229 54 02                    db      #54, #02                    ; WR1: A memory, going up
+244   222B 68 22 70                 db      #68, #22, RATE              ; WR2: B a port, fixed; the prescaler
+245   222E CD DF 00                 db      #CD, #DF, #00               ; WR4: burst; B is port #DF (the DAC)
+246   2231 A2                       db      #A2                         ; WR5: round again at the end
+247   2232 CF                       db      #CF                         ; load
+248   2233 87                       db      #87                         ; on
+249   2234              sz_dmae:
+250   2234
+251   2234              ; sz_pos: HL = where in the ring the DMA is reading
+252   2234              sz_pos:
+253   2234 01 6B 00                 ld      bc, #006B
+254   2237 3E BB                    ld      a, #BB          ; read mask: port A's address
+255   2239 ED 79                    out     (c), a
+256   223B 3E 18                    ld      a, #18
+257   223D ED 79                    out     (c), a
+258   223F 3E A7                    ld      a, #A7          ; start the read
+259   2241 ED 79                    out     (c), a
+260   2243 ED 68                    in      l, (c)
+261   2245 ED 78                    in      a, (c)
+262   2247 E6 07                    and     7
+263   2249 F6 A0                    or      RINGHI
+264   224B 67                       ld      h, a
+265   224C C9                       ret
+266   224D
+267   224D              ; sz_room: waits until there are 80 places free behind where the DMA reads (32 kept clear)
+268   224D              sz_room:
+269   224D CD 34 22                 call    sz_pos
+270   2250 D9                       exx
+271   2251 E5                       push    hl
+272   2252 D9                       exx
+273   2253 D1                       pop     de              ; DE: where the next sample goes
+274   2254 B7                       or      a
+275   2255 ED 52                    sbc     hl, de          ; read - write
+276   2257 7C                       ld      a, h
+277   2258 E6 07                    and     7
+278   225A 67                       ld      h, a
+279   225B 11 70 00                 ld      de, V3_FRAME + 32
+280   225E B7                       or      a
+281   225F ED 52                    sbc     hl, de
+282   2261 38 EA                    jr      c, sz_room
+283   2263 C9                       ret
+284   2264
+285   2264              ; sz_brk: Z when CAPS SHIFT and SPACE are both held
+286   2264              sz_brk:
+287   2264 3E FE                    ld      a, #FE
+288   2266 DB FE                    in      a, (#FE)
+289   2268 47                       ld      b, a
+290   2269 3E 7F                    ld      a, #7F
+291   226B DB FE                    in      a, (#FE)
+292   226D B0                       or      b
+293   226E E6 01                    and     1
+294   2270 C9                       ret
+295   2271
+296   2271              ; sz_rdreg: A = NextReg A's value
+297   2271              sz_rdreg:
+298   2271 01 3B 24                 ld      bc, #243B
+299   2274 ED 79                    out     (c), a
+300   2276 04                       inc     b
+301   2277 ED 78                    in      a, (c)
+302   2279 C9                       ret
+303   227A
+304   227A              ; sz_page: one 8K page from NextZXOS (IDE_BANK: H = 0 a ZX page, L = 1 allocate), into
+305   227A              ; sz_pages; carry set when it got one
+306   227A              sz_page:
+307   227A 21 01 00                 ld      hl, #0001
+308   227D D9                       exx
+309   227E 11 BD 01                 ld      de, #01BD
+310   2281 0E 07                    ld      c, 7
+311   2283 CF                       rst     #08
+312   2284 94                       db      #94             ; M_P3DOS
+313   2285 D0                       ret     nc
+314   2286 3A 8A 38                 ld      a, (sz_np)
+315   2289 4F                       ld      c, a
+316   228A 06 00                    ld      b, 0
+317   228C 21 8B 38                 ld      hl, sz_pages
+318   228F 09                       add     hl, bc
+319   2290 73                       ld      (hl), e
+320   2291 3C                       inc     a
+321   2292 32 8A 38                 ld      (sz_np), a
+322   2295 37                       scf
+323   2296 C9                       ret
+324   2297              ; sz_freeall: the pages given back (IDE_BANK: L = 3 free, E = the page)
+325   2297              sz_freeall:
+326   2297 3A 8A 38                 ld      a, (sz_np)
+327   229A B7                       or      a
+328   229B C8                       ret     z
+329   229C 3D                       dec     a
+330   229D 32 8A 38                 ld      (sz_np), a
+331   22A0 4F                       ld      c, a
+332   22A1 06 00                    ld      b, 0
+333   22A3 21 8B 38                 ld      hl, sz_pages
+334   22A6 09                       add     hl, bc
+335   22A7 5E                       ld      e, (hl)
+336   22A8 21 03 00                 ld      hl, #0003
+337   22AB D9                       exx
+338   22AC 11 BD 01                 ld      de, #01BD
+339   22AF 0E 07                    ld      c, 7
+340   22B1 CF                       rst     #08
+341   22B2 94                       db      #94
+342   22B3 18 E2                    jr      sz_freeall
+343   22B5
+344   22B5              sz_nomem:
+345   22B5 21 A0 23                 ld      hl, sz_m_mem
+346   22B8 18 03                    jr      sz_fail
+347   22BA              sz_short:
+348   22BA 21 BA 23                 ld      hl, sz_m_short
+349   22BD              ; sz_fail: the esxDOS error return with the message HL (bit 7 on its last character)
+350   22BD              sz_fail:
+351   22BD ED 7B 85 38              ld      sp, (sz_bsp)
+352   22C1 22 87 38                 ld      (sz_err), hl
+353   22C4 FD 21 3A 5C              ld      iy, #5C3A
+354   22C8 FB                       ei
+355   22C9 CD 97 22                 call    sz_freeall
+356   22CC 2A 87 38                 ld      hl, (sz_err)
+357   22CF AF                       xor     a
+358   22D0 37                       scf
+359   22D1 C9                       ret
+360   22D2
+361   22D2              ; sz_print: the text HL (0 ended) on the screen (the ROM's channel 2)
+362   22D2              sz_print:
+363   22D2 E5                       push    hl
+364   22D3 3E 02                    ld      a, 2
+365   22D5 DF                       rst     #18
+366   22D6 01 16                    dw      #1601           ; CHAN-OPEN
+367   22D8 E1                       pop     hl
+368   22D9              sz_pr1:
+369   22D9 7E                       ld      a, (hl)
+370   22DA B7                       or      a
+371   22DB C8                       ret     z
+372   22DC E5                       push    hl
+373   22DD D7                       rst     #10
+374   22DE E1                       pop     hl
+375   22DF 23                       inc     hl
+376   22E0 18 F7                    jr      sz_pr1
+377   22E2
+378   22E2              ; sz_cmdline: the arguments (sz_args) to sz_text (at most 250 characters, up to 0, #0D or a ':'
+379   22E2              ; outside quotes); -p: phonemes; -h n: the pitch
+380   22E2              sz_cmdline:
+381   22E2 AF                       xor     a
+382   22E3 32 9D 38                 ld      (sz_tlen), a
+383   22E6 32 9C 38                 ld      (sz_mode), a
+384   22E9 2A 83 38                 ld      hl, (sz_args)
+385   22EC 7C                       ld      a, h
+386   22ED B5                       or      l
+387   22EE C8                       ret     z
+388   22EF              sz_opt:
+389   22EF CD 6B 23                 call    sz_skipsp
+390   22F2 7E                       ld      a, (hl)
+391   22F3 FE 2D                    cp      "-"
+392   22F5 20 43                    jr      nz, sz_copy
+393   22F7 23                       inc     hl
+394   22F8 7E                       ld      a, (hl)
+395   22F9 23                       inc     hl
+396   22FA F6 20                    or      #20
+397   22FC FE 70                    cp      "p"
+398   22FE 20 07                    jr      nz, sz_o1
+399   2300 3E 01                    ld      a, 1
+400   2302 32 9C 38                 ld      (sz_mode), a
+401   2305 18 E8                    jr      sz_opt
+402   2307              sz_o1:
+403   2307 FE 68                    cp      "h"
+404   2309 20 E4                    jr      nz, sz_opt      ; (any other option: skipped)
+405   230B CD 6B 23                 call    sz_skipsp
+406   230E 11 00 00                 ld      de, 0           ; the number
+407   2311              sz_num:
+408   2311 7E                       ld      a, (hl)
+409   2312 D6 30                    sub     "0"
+410   2314 38 14                    jr      c, sz_ndone
+411   2316 FE 0A                    cp      10
+412   2318 30 10                    jr      nc, sz_ndone
+413   231A 23                       inc     hl
+414   231B E5                       push    hl
+415   231C 62                       ld      h, d
+416   231D 6B                       ld      l, e
+417   231E 29                       add     hl, hl
+418   231F 29                       add     hl, hl
+419   2320 19                       add     hl, de
+420   2321 29                       add     hl, hl          ; * 10
+421   2322 5F                       ld      e, a
+422   2323 16 00                    ld      d, 0
+423   2325 19                       add     hl, de
+424   2326 EB                       ex      de, hl
+425   2327 E1                       pop     hl
+426   2328 18 E7                    jr      sz_num
+427   232A              sz_ndone:
+428   232A E5                       push    hl
+429   232B CD 9C 27                 call    v3_pitch
+430   232E 30 07                    jr      nc, sz_np0
+431   2330 32 69 27                 ld      (v3_p0), a
+432   2333 78                       ld      a, b
+433   2334 32 6A 27                 ld      (v3_span), a
+434   2337              sz_np0:
+435   2337 E1                       pop     hl
+436   2338 18 B5                    jr      sz_opt
+437   233A              sz_copy:
+438   233A 11 C3 38                 ld      de, sz_text
+439   233D 01 00 FA                 ld      bc, 250 * 256   ; B: room, C: 1 inside quotes
+440   2340              sz_c1:
+441   2340 7E                       ld      a, (hl)
+442   2341 B7                       or      a
+443   2342 28 1D                    jr      z, sz_cend
+444   2344 FE 0D                    cp      #0D
+445   2346 28 19                    jr      z, sz_cend
+446   2348 FE 22                    cp      34
+447   234A 20 08                    jr      nz, sz_c2
+448   234C 79                       ld      a, c
+449   234D EE 01                    xor     1
+450   234F 4F                       ld      c, a
+451   2350 3E 22                    ld      a, 34
+452   2352 18 08                    jr      sz_c3
+453   2354              sz_c2:
+454   2354 FE 3A                    cp      ":"
+455   2356 20 04                    jr      nz, sz_c3
+456   2358 CB 41                    bit     0, c
+457   235A 28 05                    jr      z, sz_cend
+458   235C              sz_c3:
+459   235C 12                       ld      (de), a
+460   235D 23                       inc     hl
+461   235E 13                       inc     de
+462   235F 10 DF                    djnz    sz_c1
+463   2361              sz_cend:
+464   2361 7B                       ld      a, e
+465   2362 D6 C3                    sub     low sz_text
+466   2364 32 9D 38                 ld      (sz_tlen), a
+467   2367 32 A0 38                 ld      (sz_desc + 2), a
+468   236A C9                       ret
+469   236B              sz_skipsp:
+470   236B 7E                       ld      a, (hl)
+471   236C FE 20                    cp      " "
+472   236E C0                       ret     nz
+473   236F 23                       inc     hl
+474   2370 18 F9                    jr      sz_skipsp
+475   2372
+476   2372 53 41 59 20  sz_m_use:   db      "SAY text  (or -p phonemes;", 13, " -h Hz the pitch)", 13, 0
+476   2376 74 65 78 74
+476   237A 20 20 28 6F
+476   237E 72 20 2D 70
+476   2382 20 70 68 6F
+476   2386 6E 65 6D 65
+476   238A 73 3B 0D 20
+476   238E 2D 68 20 48
+476   2392 7A 20 74 68
+476   2396 65 20 70 69
+476   239A 74 63 68 29
+476   239E 0D 00
+477   23A0 4E 6F 20 66  sz_m_mem:   db      "No free 8K pages (IDE_BAN", "K" + #80
+477   23A4 72 65 65 20
+477   23A8 38 4B 20 70
+477   23AC 61 67 65 73
+477   23B0 20 28 49 44
+477   23B4 45 5F 42 41
+477   23B8 4E CB
+478   23BA 53 41 59 27  sz_m_short: db      "SAY's tables are not all in i", "t" + #80
+478   23BE 73 20 74 61
+478   23C2 62 6C 65 73
+478   23C6 20 61 72 65
+478   23CA 20 6E 6F 74
+478   23CE 20 61 6C 6C
+478   23D2 20 69 6E 20
+478   23D6 69 F4
+479   23D8
+480   23D8                          include "../src/v3core.asm"
+# file opened: v3core.asm
+  1+  23D8              ; v3core.asm - CPC SPEECH v3: phoneme codes to samples, as tools/v3model.py makes them (exactly)
+  2+  23D8              ; (c) 2026 Cyborg Unicorn Pty Ltd - MIT License
+  3+  23D8              ;
+  4+  23D8              ; Included by each machine's program (sjasmplus), which first defines:
+  5+  23D8              ;   V3D      the page (high byte) v3data.bin is at, while speaking (16K: build/gen/v3data.bin)
+  6+  23D8              ;   V3RING   a page of RAM for the echo (256 bytes, page aligned)
+  7+  23D8              ;   V3_OUT   a macro: give out the sample in A (signed, -128..127). It may use A, HL and the
+  8+  23D8              ;            other registers (exx), not BC, DE or IX
+  9+  23D8              ; and includes build/gen/v3tab.inc. The code must run in RAM (it changes itself).
+ 10+  23D8              ;
+ 11+  23D8              ;   v3_start   HL: the codes (tools/nrl.js's, 0-44, ended by 255). Counts the frames, sets up.
+ 12+  23D8              ;   v3_frame   makes the next frame's 80 samples (each through V3_OUT). Carry set: there were
+ 13+  23D8              ;              no more (nothing given out).
+ 14+  23D8              ;
+ 15+  23D8              ; A sample (v3_smp): three damped sines on the beat, the noise, the echo. Every 4 samples (v3_grp)
+ 16+  23D8              ; the formants' levels are found again: the level at the beat less the E table's fall since it.
+ 17+  23D8              ; Uses all the registers, IX and IY too (IY is kept).
+ 18+  23D8
+ 19+  23D8              PH_WORD_V3  equ     41
+ 20+  23D8              V3_NVOWEL   equ     16
+ 21+  23D8              V3F_NASAL   equ     1
+ 22+  23D8              V3F_NEXT    equ     2
+ 23+  23D8              V3F_KEEP    equ     4
+ 24+  23D8              V3F_LAST    equ     128
+ 25+  23D8
+ 26+  23D8              ; ---- v3_start: HL the codes ----
+ 27+  23D8              v3_start:
+ 28+  23D8 22 6B 27                 ld      (v3_cp), hl
+ 29+  23DB                          ; the frames there will be (as v3_nextseg finds them), less one: the pitch's fall
+ 30+  23DB 11 00 00                 ld      de, 0
+ 31+  23DE 3E 01                    ld      a, 1
+ 32+  23E0 32 71 27                 ld      (v3_first), a
+ 33+  23E3              vs_code:
+ 34+  23E3 7E                       ld      a, (hl)
+ 35+  23E4 23                       inc     hl
+ 36+  23E5 FE FF                    cp      255
+ 37+  23E7 28 21                    jr      z, vs_counted
+ 38+  23E9 E5                       push    hl
+ 39+  23EA CD 57 24                 call    v3_stress       ; C: stressed (1/0), HL: its first segment
+ 40+  23ED              vs_seg:
+ 41+  23ED 79                       ld      a, c            ; frames: stressed, or not
+ 42+  23EE B7                       or      a
+ 43+  23EF 7E                       ld      a, (hl)
+ 44+  23F0 20 03                    jr      nz, vs_s
+ 45+  23F2 23                       inc     hl
+ 46+  23F3 7E                       ld      a, (hl)
+ 47+  23F4 2B                       dec     hl
+ 48+  23F5              vs_s:
+ 49+  23F5 83                       add     a, e
+ 50+  23F6 5F                       ld      e, a
+ 51+  23F7 30 01                    jr      nc, vs_nc
+ 52+  23F9 14                       inc     d
+ 53+  23FA              vs_nc:
+ 54+  23FA 23                       inc     hl
+ 55+  23FB 23                       inc     hl
+ 56+  23FC 7E                       ld      a, (hl)         ; flags
+ 57+  23FD D5                       push    de
+ 58+  23FE 11 0C 00                 ld      de, V3_SEGLEN - 2
+ 59+  2401 19                       add     hl, de
+ 60+  2402 D1                       pop     de
+ 61+  2403 E6 80                    and     V3F_LAST
+ 62+  2405 28 E6                    jr      z, vs_seg
+ 63+  2407 E1                       pop     hl
+ 64+  2408 18 D9                    jr      vs_code
+ 65+  240A              vs_counted:
+ 66+  240A 7A                       ld      a, d
+ 67+  240B B3                       or      e
+ 68+  240C 28 01                    jr      z, vs_none
+ 69+  240E 1B                       dec     de
+ 70+  240F              vs_none:
+ 71+  240F ED 53 89 27              ld      (v3_tot), de
+ 72+  2413 3E 01                    ld      a, 1
+ 73+  2415 32 71 27                 ld      (v3_first), a
+ 74+  2418 32 73 27                 ld      (v3_init), a
+ 75+  241B 32 74 27                 ld      (v3_fi), a
+ 76+  241E AF                       xor     a
+ 77+  241F 32 6F 27                 ld      (v3_sn), a
+ 78+  2422 32 70 27                 ld      (v3_sfl), a     ; no segment yet: v3_nextseg takes the next code
+ 79+  2425 32 8E 27                 ld      (v3_e), a
+ 80+  2428 32 C1 26                 ld      (v3_lb1 + 1), a ; no beat yet: the levels 0, the count 1, t 0
+ 81+  242B 32 A5 26                 ld      (v3_lb2 + 1), a
+ 82+  242E 32 B2 26                 ld      (v3_lb3 + 1), a
+ 83+  2431 3C                       inc     a
+ 84+  2432 32 8F 27                 ld      (v3_bc), a
+ 85+  2435 32 9E 26                 ld      (v3_perl + 1), a
+ 86+  2438 AF                       xor     a
+ 87+  2439 32 87 27                 ld      (v3_acc), a
+ 88+  243C 32 88 27                 ld      (v3_acc + 1), a
+ 89+  243F 21 7D 27                 ld      hl, v3_c        ; the formants, levels and noise as they are: none
+ 90+  2442 06 08                    ld      b, 8
+ 91+  2444              vs_clr:
+ 92+  2444 77                       ld      (hl), a
+ 93+  2445 23                       inc     hl
+ 94+  2446 10 FC                    djnz    vs_clr
+ 95+  2448 3A 69 27                 ld      a, (v3_p0)
+ 96+  244B 32 86 27                 ld      (v3_per), a
+ 97+  244E 21 00 A8                 ld      hl, V3RING * 256
+ 98+  2451              vs_ring:
+ 99+  2451 36 00                    ld      (hl), 0
+100+  2453 2C                       inc     l
+101+  2454 20 FB                    jr      nz, vs_ring
+102+  2456 C9                       ret
+103+  2457
+104+  2457              ; ---- v3_stress: A a code. C: 1 if it is stressed (a word's first vowel), HL: its first segment
+105+  2457              v3_stress:
+106+  2457 0E 00                    ld      c, 0
+107+  2459 FE 29                    cp      PH_WORD_V3
+108+  245B 20 07                    jr      nz, vt_nw
+109+  245D 47                       ld      b, a
+110+  245E 3E 01                    ld      a, 1
+111+  2460 32 71 27                 ld      (v3_first), a
+112+  2463 78                       ld      a, b
+113+  2464              vt_nw:
+114+  2464 FE 10                    cp      V3_NVOWEL
+115+  2466 30 0A                    jr      nc, vt_seg
+116+  2468 47                       ld      b, a
+117+  2469 3A 71 27                 ld      a, (v3_first)
+118+  246C 4F                       ld      c, a
+119+  246D AF                       xor     a
+120+  246E 32 71 27                 ld      (v3_first), a
+121+  2471 78                       ld      a, b
+122+  2472              vt_seg:
+123+  2472 87                       add     a, a            ; its index entry
+124+  2473 C6 18                    add     a, V3_SEGIDX
+125+  2475 6F                       ld      l, a
+126+  2476 26 C0                    ld      h, V3D
+127+  2478 7E                       ld      a, (hl)
+128+  2479 2C                       inc     l
+129+  247A 66                       ld      h, (hl)
+130+  247B 6F                       ld      l, a
+131+  247C 7C                       ld      a, h
+132+  247D C6 C0                    add     a, V3D
+133+  247F 67                       ld      h, a
+134+  2480 C9                       ret
+135+  2481
+136+  2481              ; ---- v3_nextseg: the next segment's targets. Carry: no more ----
+137+  2481              v3_nextseg:
+138+  2481 3A 73 27                 ld      a, (v3_init)    ; none yet: the first code
+139+  2484 B7                       or      a
+140+  2485 20 10                    jr      nz, vn_code
+141+  2487 3A 70 27                 ld      a, (v3_sfl)     ; the phoneme's last segment done: the next code
+142+  248A E6 80                    and     V3F_LAST
+143+  248C 20 09                    jr      nz, vn_code
+144+  248E 2A 6D 27                 ld      hl, (v3_sp)     ; else its next segment
+145+  2491 11 0E 00                 ld      de, V3_SEGLEN
+146+  2494 19                       add     hl, de
+147+  2495 18 13                    jr      vn_seg
+148+  2497              vn_code:
+149+  2497 2A 6B 27                 ld      hl, (v3_cp)
+150+  249A 7E                       ld      a, (hl)
+151+  249B FE FF                    cp      255
+152+  249D 37                       scf
+153+  249E C8                       ret     z
+154+  249F 23                       inc     hl
+155+  24A0 22 6B 27                 ld      (v3_cp), hl
+156+  24A3 CD 57 24                 call    v3_stress
+157+  24A6 79                       ld      a, c
+158+  24A7 32 72 27                 ld      (v3_str), a
+159+  24AA              vn_seg:
+160+  24AA 22 6D 27                 ld      (v3_sp), hl
+161+  24AD 3A 72 27                 ld      a, (v3_str)
+162+  24B0 B7                       or      a
+163+  24B1 7E                       ld      a, (hl)         ; frames
+164+  24B2 23                       inc     hl
+165+  24B3 20 01                    jr      nz, vn_fs
+166+  24B5 7E                       ld      a, (hl)
+167+  24B6              vn_fs:
+168+  24B6 32 6F 27                 ld      (v3_sn), a
+169+  24B9 23                       inc     hl
+170+  24BA 7E                       ld      a, (hl)         ; flags
+171+  24BB 32 70 27                 ld      (v3_sfl), a
+172+  24BE 23                       inc     hl
+173+  24BF 3A 72 27                 ld      a, (v3_str)     ; the levels: stressed, or not
+174+  24C2 B7                       or      a
+175+  24C3 20 03                    jr      nz, vn_ls
+176+  24C5 23                       inc     hl
+177+  24C6 23                       inc     hl
+178+  24C7 23                       inc     hl
+179+  24C8              vn_ls:
+180+  24C8 11 78 27                 ld      de, v3_t + 3    ; t_lv
+181+  24CB ED A0                    ldi
+182+  24CD ED A0                    ldi
+183+  24CF ED A0                    ldi
+184+  24D1 3A 72 27                 ld      a, (v3_str)
+185+  24D4 B7                       or      a
+186+  24D5 28 03                    jr      z, vn_lu
+187+  24D7 23                       inc     hl
+188+  24D8 23                       inc     hl
+189+  24D9 23                       inc     hl
+190+  24DA              vn_lu:
+191+  24DA 11 75 27                 ld      de, v3_t        ; t_inc: its own
+192+  24DD ED A0                    ldi
+193+  24DF ED A0                    ldi
+194+  24E1 ED A0                    ldi
+195+  24E3 11 7B 27                 ld      de, v3_t + 6    ; t_nk, t_nl
+196+  24E6 ED A0                    ldi
+197+  24E8 ED A0                    ldi
+198+  24EA 3A 70 27                 ld      a, (v3_sfl)
+199+  24ED E6 04                    and     V3F_KEEP
+200+  24EF 28 0E                    jr      z, vn_nk
+201+  24F1 21 7D 27                 ld      hl, v3_c        ; a pause: the formants stay where they are
+202+  24F4 11 75 27                 ld      de, v3_t
+203+  24F7 ED A0                    ldi
+204+  24F9 ED A0                    ldi
+205+  24FB ED A0                    ldi
+206+  24FD 18 2F                    jr      vn_e
+207+  24FF              vn_nk:
+208+  24FF 3A 70 27                 ld      a, (v3_sfl)
+209+  2502 E6 02                    and     V3F_NEXT
+210+  2504 28 28                    jr      z, vn_e
+211+  2506 2A 6B 27                 ld      hl, (v3_cp)     ; aspiration: the next vowel's formants, if there is one
+212+  2509              vn_look:
+213+  2509 7E                       ld      a, (hl)
+214+  250A 23                       inc     hl
+215+  250B FE FF                    cp      255
+216+  250D 28 1F                    jr      z, vn_e
+217+  250F FE 10                    cp      V3_NVOWEL
+218+  2511 30 F6                    jr      nc, vn_look
+219+  2513 87                       add     a, a
+220+  2514 C6 18                    add     a, V3_SEGIDX
+221+  2516 6F                       ld      l, a
+222+  2517 26 C0                    ld      h, V3D
+223+  2519 7E                       ld      a, (hl)
+224+  251A 2C                       inc     l
+225+  251B 66                       ld      h, (hl)
+226+  251C 6F                       ld      l, a
+227+  251D 7C                       ld      a, h
+228+  251E C6 C0                    add     a, V3D
+229+  2520 67                       ld      h, a
+230+  2521 11 09 00                 ld      de, 9
+231+  2524 19                       add     hl, de
+232+  2525 11 75 27                 ld      de, v3_t
+233+  2528 ED A0                    ldi
+234+  252A ED A0                    ldi
+235+  252C ED A0                    ldi
+236+  252E              vn_e:
+237+  252E 3A 73 27                 ld      a, (v3_init)    ; the first segment: the formants start there
+238+  2531 B7                       or      a
+239+  2532 28 17                    jr      z, vn_done
+240+  2534 AF                       xor     a
+241+  2535 32 73 27                 ld      (v3_init), a
+242+  2538 3A 70 27                 ld      a, (v3_sfl)
+243+  253B E6 04                    and     V3F_KEEP
+244+  253D 20 0C                    jr      nz, vn_done
+245+  253F 21 75 27                 ld      hl, v3_t
+246+  2542 11 7D 27                 ld      de, v3_c
+247+  2545 ED A0                    ldi
+248+  2547 ED A0                    ldi
+249+  2549 ED A0                    ldi
+250+  254B              vn_done:
+251+  254B B7                       or      a
+252+  254C C9                       ret
+253+  254D
+254+  254D              ; ---- V3_SLIDE n, s: v3_c+n moves to v3_t+n: by (the difference >> s) if that is not 0, else
+255+  254D              ; all the way (s 2: a quarter, all the way under 4; s 1: a half, all the way under 2)
+256+  254D                          macro   V3_SLIDE n, sh
+257+  254D ~                        ld      hl, v3_c + n
+258+  254D ~                        ld      a, (v3_t + n)
+259+  254D ~                        sub     (hl)
+260+  254D ~                        jr      z, 3F
+261+  254D ~                        ld      b, a
+262+  254D ~                        jp      p, 1F
+263+  254D ~                        neg
+264+  254D ~            1:
+265+  254D ~                        cp      1 << sh
+266+  254D ~                        ld      a, b
+267+  254D ~                        jr      c, 2F
+268+  254D ~                        sra     a
+269+  254D ~                        if sh == 2
+270+  254D ~                        sra     a
+271+  254D ~                        endif
+272+  254D ~            2:
+273+  254D ~                        add     a, (hl)
+274+  254D ~                        ld      (hl), a
+275+  254D ~            3:
+276+  254D                          endm
+277+  254D
+278+  254D              ; ---- v3_frame: the next frame. Carry: no more ----
+279+  254D              v3_frame:
+280+  254D 3A 6F 27                 ld      a, (v3_sn)
+281+  2550 B7                       or      a
+282+  2551 20 04                    jr      nz, vf_have
+283+  2553 CD 81 24                 call    v3_nextseg
+284+  2556 D8                       ret     c
+285+  2557              vf_have:
+286+  2557 21 6F 27                 ld      hl, v3_sn
+287+  255A 35                       dec     (hl)
+288+  255B                          V3_SLIDE 0, 2           ; the formants: a quarter of the way
+288+  255B 21 7D 27    >            ld      hl, v3_c + 0
+288+  255E 3A 75 27    >            ld      a, (v3_t + 0)
+288+  2561 96          >            sub     (hl)
+288+  2562 28 11       >            jr      z, 3F
+288+  2564 47          >            ld      b, a
+288+  2565 F2 6A 25    >            jp      p, 1F
+288+  2568 ED 44       >            neg
+288+  256A             >1:
+288+  256A FE 04       >            cp      1 << 2
+288+  256C 78          >            ld      a, b
+288+  256D 38 04       >            jr      c, 2F
+288+  256F CB 2F       >            sra     a
+288+  2571             >            if 2 == 2
+288+  2571 CB 2F       >            sra     a
+288+  2573             >            endif
+288+  2573             >2:
+288+  2573 86          >            add     a, (hl)
+288+  2574 77          >            ld      (hl), a
+288+  2575             >3:
+289+  2575                          V3_SLIDE 1, 2
+289+  2575 21 7E 27    >            ld      hl, v3_c + 1
+289+  2578 3A 76 27    >            ld      a, (v3_t + 1)
+289+  257B 96          >            sub     (hl)
+289+  257C 28 11       >            jr      z, 3F
+289+  257E 47          >            ld      b, a
+289+  257F F2 84 25    >            jp      p, 1F
+289+  2582 ED 44       >            neg
+289+  2584             >1:
+289+  2584 FE 04       >            cp      1 << 2
+289+  2586 78          >            ld      a, b
+289+  2587 38 04       >            jr      c, 2F
+289+  2589 CB 2F       >            sra     a
+289+  258B             >            if 2 == 2
+289+  258B CB 2F       >            sra     a
+289+  258D             >            endif
+289+  258D             >2:
+289+  258D 86          >            add     a, (hl)
+289+  258E 77          >            ld      (hl), a
+289+  258F             >3:
+290+  258F                          V3_SLIDE 2, 2
+290+  258F 21 7F 27    >            ld      hl, v3_c + 2
+290+  2592 3A 77 27    >            ld      a, (v3_t + 2)
+290+  2595 96          >            sub     (hl)
+290+  2596 28 11       >            jr      z, 3F
+290+  2598 47          >            ld      b, a
+290+  2599 F2 9E 25    >            jp      p, 1F
+290+  259C ED 44       >            neg
+290+  259E             >1:
+290+  259E FE 04       >            cp      1 << 2
+290+  25A0 78          >            ld      a, b
+290+  25A1 38 04       >            jr      c, 2F
+290+  25A3 CB 2F       >            sra     a
+290+  25A5             >            if 2 == 2
+290+  25A5 CB 2F       >            sra     a
+290+  25A7             >            endif
+290+  25A7             >2:
+290+  25A7 86          >            add     a, (hl)
+290+  25A8 77          >            ld      (hl), a
+290+  25A9             >3:
+291+  25A9                          V3_SLIDE 3, 1           ; the levels: half
+291+  25A9 21 80 27    >            ld      hl, v3_c + 3
+291+  25AC 3A 78 27    >            ld      a, (v3_t + 3)
+291+  25AF 96          >            sub     (hl)
+291+  25B0 28 0F       >            jr      z, 3F
+291+  25B2 47          >            ld      b, a
+291+  25B3 F2 B8 25    >            jp      p, 1F
+291+  25B6 ED 44       >            neg
+291+  25B8             >1:
+291+  25B8 FE 02       >            cp      1 << 1
+291+  25BA 78          >            ld      a, b
+291+  25BB 38 02       >            jr      c, 2F
+291+  25BD CB 2F       >            sra     a
+291+  25BF             >            if 1 == 2
+291+  25BF ~           >            sra     a
+291+  25BF             >            endif
+291+  25BF             >2:
+291+  25BF 86          >            add     a, (hl)
+291+  25C0 77          >            ld      (hl), a
+291+  25C1             >3:
+292+  25C1                          V3_SLIDE 4, 1
+292+  25C1 21 81 27    >            ld      hl, v3_c + 4
+292+  25C4 3A 79 27    >            ld      a, (v3_t + 4)
+292+  25C7 96          >            sub     (hl)
+292+  25C8 28 0F       >            jr      z, 3F
+292+  25CA 47          >            ld      b, a
+292+  25CB F2 D0 25    >            jp      p, 1F
+292+  25CE ED 44       >            neg
+292+  25D0             >1:
+292+  25D0 FE 02       >            cp      1 << 1
+292+  25D2 78          >            ld      a, b
+292+  25D3 38 02       >            jr      c, 2F
+292+  25D5 CB 2F       >            sra     a
+292+  25D7             >            if 1 == 2
+292+  25D7 ~           >            sra     a
+292+  25D7             >            endif
+292+  25D7             >2:
+292+  25D7 86          >            add     a, (hl)
+292+  25D8 77          >            ld      (hl), a
+292+  25D9             >3:
+293+  25D9                          V3_SLIDE 5, 1
+293+  25D9 21 82 27    >            ld      hl, v3_c + 5
+293+  25DC 3A 7A 27    >            ld      a, (v3_t + 5)
+293+  25DF 96          >            sub     (hl)
+293+  25E0 28 0F       >            jr      z, 3F
+293+  25E2 47          >            ld      b, a
+293+  25E3 F2 E8 25    >            jp      p, 1F
+293+  25E6 ED 44       >            neg
+293+  25E8             >1:
+293+  25E8 FE 02       >            cp      1 << 1
+293+  25EA 78          >            ld      a, b
+293+  25EB 38 02       >            jr      c, 2F
+293+  25ED CB 2F       >            sra     a
+293+  25EF             >            if 1 == 2
+293+  25EF ~           >            sra     a
+293+  25EF             >            endif
+293+  25EF             >2:
+293+  25EF 86          >            add     a, (hl)
+293+  25F0 77          >            ld      (hl), a
+293+  25F1             >3:
+294+  25F1 3A 7B 27                 ld      a, (v3_t + 6)   ; the noise: its kind if the segment has one, its level half
+295+  25F4 B7                       or      a
+296+  25F5 28 03                    jr      z, vf_nk
+297+  25F7 32 83 27                 ld      (v3_c + 6), a
+298+  25FA              vf_nk:
+299+  25FA                          V3_SLIDE 7, 1
+299+  25FA 21 84 27    >            ld      hl, v3_c + 7
+299+  25FD 3A 7C 27    >            ld      a, (v3_t + 7)
+299+  2600 96          >            sub     (hl)
+299+  2601 28 0F       >            jr      z, 3F
+299+  2603 47          >            ld      b, a
+299+  2604 F2 09 26    >            jp      p, 1F
+299+  2607 ED 44       >            neg
+299+  2609             >1:
+299+  2609 FE 02       >            cp      1 << 1
+299+  260B 78          >            ld      a, b
+299+  260C 38 02       >            jr      c, 2F
+299+  260E CB 2F       >            sra     a
+299+  2610             >            if 1 == 2
+299+  2610 ~           >            sra     a
+299+  2610             >            endif
+299+  2610             >2:
+299+  2610 86          >            add     a, (hl)
+299+  2611 77          >            ld      (hl), a
+299+  2612             >3:
+300+  2612                          ; the pitch: down a sample each time span frames have gone by tot times
+301+  2612 3A 74 27                 ld      a, (v3_fi)
+302+  2615 B7                       or      a
+303+  2616 28 06                    jr      z, vf_p
+304+  2618 AF                       xor     a
+305+  2619 32 74 27                 ld      (v3_fi), a
+306+  261C 18 25                    jr      vf_pd
+307+  261E              vf_p:
+308+  261E ED 5B 89 27              ld      de, (v3_tot)
+309+  2622 7A                       ld      a, d
+310+  2623 B3                       or      e
+311+  2624 28 1D                    jr      z, vf_pd
+312+  2626 2A 87 27                 ld      hl, (v3_acc)
+313+  2629 3A 6A 27                 ld      a, (v3_span)
+314+  262C 85                       add     a, l
+315+  262D 6F                       ld      l, a
+316+  262E 30 01                    jr      nc, vf_pa
+317+  2630 24                       inc     h
+318+  2631              vf_pa:
+319+  2631 B7                       or      a
+320+  2632 ED 52                    sbc     hl, de
+321+  2634 38 09                    jr      c, vf_pb
+322+  2636 3A 86 27                 ld      a, (v3_per)
+323+  2639 3C                       inc     a
+324+  263A 32 86 27                 ld      (v3_per), a
+325+  263D 18 F2                    jr      vf_pa
+326+  263F              vf_pb:
+327+  263F 19                       add     hl, de
+328+  2640 22 87 27                 ld      (v3_acc), hl
+329+  2643              vf_pd:
+330+  2643                          ; the samples' code set for this frame
+331+  2643 3A 7D 27                 ld      a, (v3_c)
+332+  2646 32 E5 26                 ld      (v3_i1 + 1), a
+333+  2649 3A 7E 27                 ld      a, (v3_c + 1)
+334+  264C 32 F1 26                 ld      (v3_i2 + 1), a
+335+  264F 3A 7F 27                 ld      a, (v3_c + 2)
+336+  2652 32 FD 26                 ld      (v3_i3 + 1), a
+337+  2655 3A 83 27                 ld      a, (v3_c + 6)   ; the noise loop: kind 0 the zero page
+338+  2658 C6 32                    add     a, V3_NK
+339+  265A FE 32                    cp      V3_NK
+340+  265C 20 02                    jr      nz, vf_k0
+341+  265E 3E 04                    ld      a, V3_ZERO
+342+  2660              vf_k0:
+343+  2660 C6 C0                    add     a, V3D
+344+  2662 32 DB 26                 ld      (v3_nk + 1), a
+345+  2665 3A 84 27                 ld      a, (v3_c + 7)   ; its level: 0 the zero page
+346+  2668 C6 23                    add     a, V3_NL
+347+  266A FE 23                    cp      V3_NL
+348+  266C 20 02                    jr      nz, vf_l0
+349+  266E 3E 04                    ld      a, V3_ZERO
+350+  2670              vf_l0:
+351+  2670 C6 C0                    add     a, V3D
+352+  2672 32 DF 26                 ld      (v3_nl + 1), a
+353+  2675 3A 70 27                 ld      a, (v3_sfl)     ; F1's fall: E1 at t (res 7,l), or nasal at t + 128 (set 7,l)
+354+  2678 E6 01                    and     V3F_NASAL
+355+  267A 3E BD                    ld      a, #BD
+356+  267C 28 02                    jr      z, vf_e
+357+  267E 3E FD                    ld      a, #FD
+358+  2680              vf_e:
+359+  2680 32 BD 26                 ld      (v3_f1e + 1), a
+360+  2683 FD E5                    push    iy
+361+  2685 FD 26 14                 ld      iyh, V3_FRAME / 4
+362+  2688 3A 8B 27                 ld      a, (v3_regs)    ; the samples' registers
+363+  268B 47                       ld      b, a
+364+  268C 3A 8C 27                 ld      a, (v3_regs + 1)
+365+  268F 4F                       ld      c, a
+366+  2690 3A 8D 27                 ld      a, (v3_regs + 2)
+367+  2693 57                       ld      d, a
+368+  2694 3A 8E 27                 ld      a, (v3_e)
+369+  2697 5F                       ld      e, a
+370+  2698 3A 8F 27                 ld      a, (v3_bc)
+371+  269B DD 6F                    ld      ixl, a
+372+  269D              ; ---- a group of 4 samples: the formants' levels again, E at the next sample's place in the beat
+373+  269D              v3_grp:
+374+  269D              v3_perl:
+375+  269D 3E 01                    ld      a, 1            ; the beat's length + 1, less the count: t
+376+  269F DD 95                    sub     ixl
+377+  26A1 6F                       ld      l, a
+378+  26A2 26 FB                    ld      h, V3D + V3_E23
+379+  26A4              v3_lb2:
+380+  26A4 3E 00                    ld      a, 0            ; F2's level at the beat
+381+  26A6 96                       sub     (hl)
+382+  26A7 30 01                    jr      nc, vg_2
+383+  26A9 AF                       xor     a
+384+  26AA              vg_2:
+385+  26AA C6 C4                    add     a, V3D + V3_SINE
+386+  26AC 32 F5 26                 ld      (v3_p2 + 1), a
+387+  26AF CB FD                    set     7, l
+388+  26B1              v3_lb3:
+389+  26B1 3E 00                    ld      a, 0            ; F3's
+390+  26B3 96                       sub     (hl)
+391+  26B4 30 01                    jr      nc, vg_3
+392+  26B6 AF                       xor     a
+393+  26B7              vg_3:
+394+  26B7 C6 C4                    add     a, V3D + V3_SINE
+395+  26B9 32 01 27                 ld      (v3_p3 + 1), a
+396+  26BC              v3_f1e:
+397+  26BC CB BD                    res     7, l            ; F1's: set 7,l when nasal
+398+  26BE 26 FA                    ld      h, V3D + V3_E1
+399+  26C0              v3_lb1:
+400+  26C0 3E 00                    ld      a, 0
+401+  26C2 96                       sub     (hl)
+402+  26C3 30 01                    jr      nc, vg_1
+403+  26C5 AF                       xor     a
+404+  26C6              vg_1:
+405+  26C6 C6 C4                    add     a, V3D + V3_SINE
+406+  26C8 32 E9 26                 ld      (v3_p1 + 1), a
+407+  26CB              ; ---- a sample ----
+408+  26CB              v3_smp:
+409+  26CB DD 2D                    dec     ixl             ; 2  the beat: at 0 it starts again
+410+  26CD 28 69                    jr      z, vs_beat      ; 2
+411+  26CF              vs_go:
+412+  26CF 26 A8                    ld      h, V3RING       ; 2  the echo: half the dry sample 12 ago
+413+  26D1 7B                       ld      a, e            ; 1
+414+  26D2 D6 0C                    sub     V3_ECHO         ; 2
+415+  26D4 6F                       ld      l, a            ; 1
+416+  26D5 7E                       ld      a, (hl)         ; 2
+417+  26D6 CB 2F                    sra     a               ; 2
+418+  26D8 FD 6F                    ld      iyl, a          ; 2
+419+  26DA              v3_nk:
+420+  26DA 26 00                    ld      h, 0            ; 2  the noise: its loop, then its level
+421+  26DC 6B                       ld      l, e            ; 1
+422+  26DD 6E                       ld      l, (hl)         ; 2
+423+  26DE              v3_nl:
+424+  26DE 26 00                    ld      h, 0            ; 2
+425+  26E0 7E                       ld      a, (hl)         ; 2
+426+  26E1 DD 67                    ld      ixh, a          ; 2
+427+  26E3 78                       ld      a, b            ; 1  F1
+428+  26E4              v3_i1:
+429+  26E4 C6 00                    add     a, 0            ; 2
+430+  26E6 47                       ld      b, a            ; 1
+431+  26E7 6F                       ld      l, a            ; 1
+432+  26E8              v3_p1:
+433+  26E8 26 00                    ld      h, 0            ; 2
+434+  26EA DD 7C                    ld      a, ixh          ; 2
+435+  26EC 86                       add     a, (hl)         ; 2
+436+  26ED DD 67                    ld      ixh, a          ; 2
+437+  26EF 79                       ld      a, c            ; 1  F2 (less)
+438+  26F0              v3_i2:
+439+  26F0 C6 00                    add     a, 0            ; 2
+440+  26F2 4F                       ld      c, a            ; 1
+441+  26F3 6F                       ld      l, a            ; 1
+442+  26F4              v3_p2:
+443+  26F4 26 00                    ld      h, 0            ; 2
+444+  26F6 DD 7C                    ld      a, ixh          ; 2
+445+  26F8 96                       sub     (hl)            ; 2
+446+  26F9 DD 67                    ld      ixh, a          ; 2
+447+  26FB 7A                       ld      a, d            ; 1  F3
+448+  26FC              v3_i3:
+449+  26FC C6 00                    add     a, 0            ; 2
+450+  26FE 57                       ld      d, a            ; 1
+451+  26FF 6F                       ld      l, a            ; 1
+452+  2700              v3_p3:
+453+  2700 26 00                    ld      h, 0            ; 2
+454+  2702 DD 7C                    ld      a, ixh          ; 2
+455+  2704 86                       add     a, (hl)         ; 2  the dry sample: into the echo
+456+  2705 26 A8                    ld      h, V3RING       ; 2
+457+  2707 6B                       ld      l, e            ; 1
+458+  2708 77                       ld      (hl), a         ; 2
+459+  2709 FD 85                    add     a, iyl          ; 2  the echo added
+460+  270B                          V3_OUT
+460+  270B D9          >            exx
+460+  270C EE 80       >            xor     #80
+460+  270E 77          >            ld      (hl), a
+460+  270F 23          >            inc     hl
+460+  2710 CB 9C       >            res     3, h            ; #A800 -> #A000
+460+  2712 D9          >            exx
+461+  2713 1C                       inc     e               ; 1
+462+  2714 7B                       ld      a, e            ; 1
+463+  2715 E6 03                    and     3               ; 2
+464+  2717 C2 CB 26                 jp      nz, v3_smp      ; 3
+465+  271A FD 25                    dec     iyh             ; 2
+466+  271C C2 9D 26                 jp      nz, v3_grp      ; 3
+467+  271F FD E1                    pop     iy              ; the frame done: the registers kept for the next
+468+  2721 78                       ld      a, b
+469+  2722 32 8B 27                 ld      (v3_regs), a
+470+  2725 79                       ld      a, c
+471+  2726 32 8C 27                 ld      (v3_regs + 1), a
+472+  2729 7A                       ld      a, d
+473+  272A 32 8D 27                 ld      (v3_regs + 2), a
+474+  272D 7B                       ld      a, e
+475+  272E 32 8E 27                 ld      (v3_e), a
+476+  2731 DD 7D                    ld      a, ixl
+477+  2733 32 8F 27                 ld      (v3_bc), a
+478+  2736 B7                       or      a
+479+  2737 C9                       ret
+480+  2738              ; a beat: the phases 0, the levels the frame's, the count its length
+481+  2738              vs_beat:
+482+  2738 3A 86 27                 ld      a, (v3_per)
+483+  273B DD 6F                    ld      ixl, a
+484+  273D 3C                       inc     a
+485+  273E 32 9E 26                 ld      (v3_perl + 1), a
+486+  2741 3A 80 27                 ld      a, (v3_c + 3)
+487+  2744 32 C1 26                 ld      (v3_lb1 + 1), a
+488+  2747 C6 C4                    add     a, V3D + V3_SINE
+489+  2749 32 E9 26                 ld      (v3_p1 + 1), a
+490+  274C 3A 81 27                 ld      a, (v3_c + 4)
+491+  274F 32 A5 26                 ld      (v3_lb2 + 1), a
+492+  2752 C6 C4                    add     a, V3D + V3_SINE
+493+  2754 32 F5 26                 ld      (v3_p2 + 1), a
+494+  2757 3A 82 27                 ld      a, (v3_c + 5)
+495+  275A 32 B2 26                 ld      (v3_lb3 + 1), a
+496+  275D C6 C4                    add     a, V3D + V3_SINE
+497+  275F 32 01 27                 ld      (v3_p3 + 1), a
+498+  2762 AF                       xor     a
+499+  2763 47                       ld      b, a
+500+  2764 4F                       ld      c, a
+501+  2765 57                       ld      d, a
+502+  2766 C3 CF 26                 jp      vs_go
+503+  2769
+504+  2769              ; ---- the variables ----
+505+  2769 48           v3_p0:      db      72              ; the beat at the start (samples: 7812.5 / 108 Hz)
+506+  276A 09           v3_span:    db      9               ; and how much longer it is by the end
+507+  276B 00 00        v3_cp:      dw      0               ; the next code
+508+  276D 00 00        v3_sp:      dw      0               ; the segment
+509+  276F 00           v3_sn:      db      0               ; its frames left
+510+  2770 00           v3_sfl:     db      0               ; its flags
+511+  2771 00           v3_first:   db      0               ; the next vowel is a word's first
+512+  2772 00           v3_str:     db      0               ; this phoneme is stressed
+513+  2773 00           v3_init:    db      0               ; no segment yet
+514+  2774 00           v3_fi:      db      0               ; the first frame (the pitch stays)
+515+  2775 00 00 00...  v3_t:       ds      8               ; the targets: F1-F3 steps, levels, noise kind, noise level
+516+  277D 00 00 00...  v3_c:       ds      8               ; as they are now
+517+  2785 00           v3_e1:      db      0               ; F1's E table: 0, or 128 nasal
+518+  2786 00           v3_per:     db      0               ; the beat (samples)
+519+  2787 00 00        v3_acc:     dw      0
+520+  2789 00 00        v3_tot:     dw      0               ; the frames less one
+521+  278B 00 00 00     v3_regs:    ds      3               ; the phases (B, C, D)
+522+  278E 00           v3_e:       db      0               ; the noise and echo index (E)
+523+  278F 00           v3_bc:      db      0               ; the beat's count (IXL)
+524+  2790
+# file closed: v3core.asm
+481   2790                          include "../src/v3front.asm"
+# file opened: v3front.asm
+  1+  2790              ; v3front.asm - CPC SPEECH v3's text end: the text made ready and turned into phoneme codes
+  2+  2790              ; with the NRL rules (core.asm, the same as the v1 ROMs'), the codes kept for src/v3core.asm.
+  3+  2790              ; (c) 2026 Cyborg Unicorn Pty Ltd - MIT License
+  4+  2790              ;
+  5+  2790              ; Included by each machine's program, with build/gen/rules.inc. IY: the variables (V_*), whose
+  6+  2790              ; V_P is a page P of RAM: P+3 the text made ready (256 bytes), P+4 and P+5 the codes (up to 511,
+  7+  2790              ; then 255).
+  8+  2790              ;   v3_text   IX: a string's descriptor's address (as BASIC's: the length, then the address)
+  9+  2790              ;             -> the codes at P+4 (get_text, translate)
+ 10+  2790              ;   v3_phon   the same for phoneme names (|SAYP: "HH EH L OW", , and . pauses)
+ 11+  2790              ;   then v3_start with HL = P+4 * 256 (v3core.asm)
+ 12+  2790              ;   v3_pitch  DE: Hz (62-250) -> A the beat at the start, B how much longer by the end (v3_p0,
+ 13+  2790              ;             v3_span), carry set; carry clear for any other Hz
+ 14+  2790
+ 15+  2790                          include "v3vars.inc"
+# file opened: v3vars.inc
+  1++ 2790              ; v3vars.inc - CPC SPEECH v3's variables, IY+ (core.asm's, as in speech.asm, then v3's)
+  2++ 2790              ; (c) 2026 Cyborg Unicorn Pty Ltd - MIT License
+  3++ 2790                          ifndef  V3VARS_INC
+  4++ 2790                          define  V3VARS_INC
+  5++ 2790              V_P         equ     0               ; page P (its high byte)
+  6++ 2790              V_OWN       equ     1               ; (the CPC ROM's slot)
+  7++ 2790              V_MODE      equ     2
+  8++ 2790              V_PH        equ     3
+  9++ 2790              V_DIR       equ     5               ; rule matching: 1 forwards, 255 backwards
+ 10++ 2790              V_RULE      equ     6               ; (2) the rule being tried
+ 11++ 2790              V_LP        equ     8               ; (2) its LEFT
+ 12++ 2790              V_LN        equ     10
+ 13++ 2790              V_MP        equ     11              ; (2) its MATCH
+ 14++ 2790              V_MN        equ     13
+ 15++ 2790              V_RP        equ     14              ; (2) its RIGHT
+ 16++ 2790              V_RN        equ     16
+ 17++ 2790              V_PP        equ     17              ; (2) its phonemes
+ 18++ 2790              V_PN        equ     19
+ 19++ 2790              V_NEXT      equ     20              ; (2) the rule after it
+ 20++ 2790              V_POS       equ     22              ; (2) the place in the text
+ 21++ 2790              V_OUT       equ     24              ; (2) where the next code goes
+ 22++ 2790              V_DROM      equ     26              ; (the CPC: the data ROM's slot)
+ 23++ 2790              V_DESC      equ     27              ; (3: the CPC) the text's descriptor: its length, its address
+ 24++ 2790              V_PARM      equ     30              ; (2: the CPC) IX's word: V_DESC's address
+ 25++ 2790              V_SIZE      equ     32
+ 26++ 2790
+ 27++ 2790              ; DIAGB colour: (the diagnostic build, -DDIAG) the border to a hardware colour; BC, AF kept
+ 28++ 2790              DG_RED      equ     #4C
+ 29++ 2790              DG_YELLOW   equ     #4A
+ 30++ 2790              DG_GREEN    equ     #52
+ 31++ 2790              DG_BLUE     equ     #55
+ 32++ 2790              DG_CYAN     equ     #53
+ 33++ 2790              DG_MAGENTA  equ     #4D
+ 34++ 2790              DG_WHITE    equ     #4B
+ 35++ 2790                          macro   DIAGB colour
+ 36++ 2790 ~                        ifdef   DIAG
+ 37++ 2790 ~                        push    bc
+ 38++ 2790 ~                        ld      bc, #7F10
+ 39++ 2790 ~                        out     (c), c
+ 40++ 2790 ~                        ld      c, colour
+ 41++ 2790 ~                        out     (c), c
+ 42++ 2790 ~                        pop     bc
+ 43++ 2790 ~                        endif
+ 44++ 2790                          endm
+ 45++ 2790                          endif
+ 46++ 2790
+# file closed: v3vars.inc
+ 16+  2790
+ 17+  2790              v3_text:
+ 18+  2790 CD 05 28                 call    get_text
+ 19+  2793 C3 D0 28                 jp      translate
+ 20+  2796              v3_phon:
+ 21+  2796 CD 05 28                 call    get_text
+ 22+  2799 C3 64 2B                 jp      phonemes
+ 23+  279C
+ 24+  279C              ; ---- v3_pitch: the beat 7812.5 / Hz and 7812.5 / (0.89 Hz), each to the nearest sample (as
+ 25+  279C              ; tools/v3model.py) ----
+ 26+  279C              v3_pitch:
+ 27+  279C 7A                       ld      a, d
+ 28+  279D B7                       or      a
+ 29+  279E C0                       ret     nz              ; (carry clear)
+ 30+  279F 7B                       ld      a, e
+ 31+  27A0 FE 3E                    cp      62
+ 32+  27A2 3F                       ccf
+ 33+  27A3 D0                       ret     nc
+ 34+  27A4 FE FB                    cp      251
+ 35+  27A6 D0                       ret     nc
+ 36+  27A7 21 09 3D                 ld      hl, 15625       ; 2 x 7812.5: (15625 / Hz + 1) / 2
+ 37+  27AA CD BA 27                 call    vp_div
+ 38+  27AD 4D                       ld      c, l
+ 39+  27AE 21 94 44                 ld      hl, 17556       ; 2 x 7812.5 / 0.89
+ 40+  27B1 CD BA 27                 call    vp_div
+ 41+  27B4 7D                       ld      a, l
+ 42+  27B5 91                       sub     c
+ 43+  27B6 47                       ld      b, a
+ 44+  27B7 79                       ld      a, c
+ 45+  27B8 37                       scf
+ 46+  27B9 C9                       ret
+ 47+  27BA              vp_div:
+ 48+  27BA C5                       push    bc
+ 49+  27BB 06 10                    ld      b, 16
+ 50+  27BD AF                       xor     a
+ 51+  27BE              vp_d1:
+ 52+  27BE 29                       add     hl, hl
+ 53+  27BF 17                       rla
+ 54+  27C0 38 03                    jr      c, vp_d3        ; (past 255: more than E for certain)
+ 55+  27C2 BB                       cp      e
+ 56+  27C3 38 02                    jr      c, vp_d2
+ 57+  27C5              vp_d3:
+ 58+  27C5 93                       sub     e
+ 59+  27C6 2C                       inc     l
+ 60+  27C7              vp_d2:
+ 61+  27C7 10 F5                    djnz    vp_d1
+ 62+  27C9 23                       inc     hl              ; to the nearest: (x + 1) / 2
+ 63+  27CA CB 3C                    srl     h
+ 64+  27CC CB 1D                    rr      l
+ 65+  27CE C1                       pop     bc
+ 66+  27CF C9                       ret
+ 67+  27D0
+ 68+  27D0              ; ---- out_*: the codes, as they are, from P+4 (at most 511, then 255) ----
+ 69+  27D0              out_start:
+ 70+  27D0 FD 7E 00                 ld      a, (iy+V_P)
+ 71+  27D3 C6 04                    add     a, 4
+ 72+  27D5 FD 77 19                 ld      (iy+V_OUT+1), a
+ 73+  27D8 FD 36 18 00              ld      (iy+V_OUT), 0
+ 74+  27DC C9                       ret
+ 75+  27DD              out_code:
+ 76+  27DD E5                       push    hl
+ 77+  27DE FD 6E 18                 ld      l, (iy+V_OUT)
+ 78+  27E1 FD 66 19                 ld      h, (iy+V_OUT+1)
+ 79+  27E4 47                       ld      b, a
+ 80+  27E5 FD 7E 00                 ld      a, (iy+V_P)     ; full: the last place (P+5, 255) is for the end
+ 81+  27E8 C6 05                    add     a, 5
+ 82+  27EA BC                       cp      h
+ 83+  27EB 20 05                    jr      nz, oc_room
+ 84+  27ED 7D                       ld      a, l
+ 85+  27EE FE FF                    cp      255
+ 86+  27F0 28 08                    jr      z, oc_full
+ 87+  27F2              oc_room:
+ 88+  27F2 70                       ld      (hl), b
+ 89+  27F3 23                       inc     hl
+ 90+  27F4 FD 75 18                 ld      (iy+V_OUT), l
+ 91+  27F7 FD 74 19                 ld      (iy+V_OUT+1), h
+ 92+  27FA              oc_full:
+ 93+  27FA E1                       pop     hl
+ 94+  27FB C9                       ret
+ 95+  27FC              out_end:
+ 96+  27FC FD 6E 18                 ld      l, (iy+V_OUT)
+ 97+  27FF FD 66 19                 ld      h, (iy+V_OUT+1)
+ 98+  2802 36 FF                    ld      (hl), 255
+ 99+  2804 C9                       ret
+100+  2805
+101+  2805                          include "core.asm"
+# file opened: core.asm
+  1++ 2805              ; core.asm - CPC SPEECH's shared part (the ROM, speech.asm, and the Plus's, speechp.asm):
+  2++ 2805              ; the text made ready, the NRL rules, |SAYP's phoneme names. It writes its codes with out_start,
+  3++ 2805              ; out_code and out_end, which each includes itself. IY: the variables, P their page (V_P)
+  4++ 2805              ; (c) 2026 Cyborg Unicorn Pty Ltd
+  5++ 2805
+  6++ 2805              ; get_text: the string (IX: its descriptor's address) made ready in P+&300: capitals, digits as
+  7++ 2805              ; words, a space round every run of other characters, spaces squeezed to one, a space at each
+  8++ 2805              ; end, 0 before and after. At most 250 characters
+  9++ 2805              get_text:
+ 10++ 2805 DD 6E 00                 ld      l, (ix+0)
+ 11++ 2808 DD 66 01                 ld      h, (ix+1)
+ 12++ 280B 4E                       ld      c, (hl)         ; the length
+ 13++ 280C 23                       inc     hl
+ 14++ 280D 5E                       ld      e, (hl)
+ 15++ 280E 23                       inc     hl
+ 16++ 280F 56                       ld      d, (hl)         ; DE: the characters
+ 17++ 2810 FD 7E 00                 ld      a, (iy+V_P)
+ 18++ 2813 C6 03                    add     a, 3
+ 19++ 2815 67                       ld      h, a
+ 20++ 2816 2E 00                    ld      l, 0
+ 21++ 2818 36 00                    ld      (hl), 0         ; the guard before
+ 22++ 281A 2C                       inc     l
+ 23++ 281B 36 20                    ld      (hl), " "
+ 24++ 281D 2C                       inc     l
+ 25++ 281E              gt_loop:
+ 26++ 281E 79                       ld      a, c
+ 27++ 281F B7                       or      a
+ 28++ 2820 28 60                    jr      z, gt_end
+ 29++ 2822 0D                       dec     c
+ 30++ 2823 1A                       ld      a, (de)
+ 31++ 2824 13                       inc     de
+ 32++ 2825 FE 61                    cp      "a"
+ 33++ 2827 38 06                    jr      c, gt_1
+ 34++ 2829 FE 7B                    cp      "z" + 1
+ 35++ 282B 30 02                    jr      nc, gt_1
+ 36++ 282D E6 DF                    and     #DF             ; a small letter: a capital
+ 37++ 282F              gt_1:
+ 38++ 282F FE 09                    cp      9
+ 39++ 2831 28 48                    jr      z, gt_sp
+ 40++ 2833 FE 0D                    cp      13
+ 41++ 2835 28 44                    jr      z, gt_sp
+ 42++ 2837 FE 0A                    cp      10
+ 43++ 2839 28 40                    jr      z, gt_sp
+ 44++ 283B FE 20                    cp      " "
+ 45++ 283D 28 3C                    jr      z, gt_sp
+ 46++ 283F FE 41                    cp      "A"
+ 47++ 2841 38 04                    jr      c, gt_other
+ 48++ 2843 FE 5B                    cp      "Z" + 1
+ 49++ 2845 38 36                    jr      c, gt_put
+ 50++ 2847              gt_other:
+ 51++ 2847 FE 80                    cp      128
+ 52++ 2849 30 D3                    jr      nc, gt_loop     ; (not ASCII: dropped)
+ 53++ 284B F5                       push    af
+ 54++ 284C 3E 20                    ld      a, " "
+ 55++ 284E CD 8A 28                 call    gt_add
+ 56++ 2851 F1                       pop     af
+ 57++ 2852 FE 30                    cp      "0"
+ 58++ 2854 38 22                    jr      c, gt_o1
+ 59++ 2856 FE 3A                    cp      "9" + 1
+ 60++ 2858 30 1E                    jr      nc, gt_o1
+ 61++ 285A                          ; a digit: its word
+ 62++ 285A D5                       push    de
+ 63++ 285B D6 30                    sub     "0"
+ 64++ 285D 11 9E 28                 ld      de, digits
+ 65++ 2860 B7                       or      a
+ 66++ 2861 28 08                    jr      z, gt_d2
+ 67++ 2863 47                       ld      b, a
+ 68++ 2864              gt_d1:
+ 69++ 2864 1A                       ld      a, (de)
+ 70++ 2865 13                       inc     de
+ 71++ 2866 B7                       or      a
+ 72++ 2867 20 FB                    jr      nz, gt_d1
+ 73++ 2869 10 F9                    djnz    gt_d1
+ 74++ 286B              gt_d2:
+ 75++ 286B 1A                       ld      a, (de)
+ 76++ 286C B7                       or      a
+ 77++ 286D 28 06                    jr      z, gt_d3
+ 78++ 286F CD 8A 28                 call    gt_add
+ 79++ 2872 13                       inc     de
+ 80++ 2873 18 F6                    jr      gt_d2
+ 81++ 2875              gt_d3:
+ 82++ 2875 D1                       pop     de
+ 83++ 2876 18 03                    jr      gt_sp
+ 84++ 2878              gt_o1:
+ 85++ 2878 CD 8A 28                 call    gt_add
+ 86++ 287B              gt_sp:
+ 87++ 287B 3E 20                    ld      a, " "
+ 88++ 287D              gt_put:
+ 89++ 287D CD 8A 28                 call    gt_add
+ 90++ 2880 18 9C                    jr      gt_loop
+ 91++ 2882              gt_end:
+ 92++ 2882 3E 20                    ld      a, " "
+ 93++ 2884 CD 8A 28                 call    gt_add
+ 94++ 2887 36 00                    ld      (hl), 0         ; the guard after
+ 95++ 2889 C9                       ret
+ 96++ 288A              ; gt_add: A into the text (a space after a space is not added; full at 250)
+ 97++ 288A              gt_add:
+ 98++ 288A FE 20                    cp      " "
+ 99++ 288C 20 08                    jr      nz, gt_a1
+100++ 288E 2D                       dec     l
+101++ 288F 7E                       ld      a, (hl)
+102++ 2890 2C                       inc     l
+103++ 2891 FE 20                    cp      " "
+104++ 2893 C8                       ret     z
+105++ 2894 3E 20                    ld      a, " "
+106++ 2896              gt_a1:
+107++ 2896 47                       ld      b, a
+108++ 2897 7D                       ld      a, l
+109++ 2898 FE FB                    cp      251
+110++ 289A D0                       ret     nc
+111++ 289B 70                       ld      (hl), b
+112++ 289C 2C                       inc     l
+113++ 289D C9                       ret
+114++ 289E 5A 45 52 4F  digits:     db      "ZERO", 0, "ONE", 0, "TWO", 0, "THREE", 0, "FOUR", 0
+114++ 28A2 00 4F 4E 45
+114++ 28A6 00 54 57 4F
+114++ 28AA 00 54 48 52
+114++ 28AE 45 45 00 46
+114++ 28B2 4F 55 52 00
+115++ 28B6 46 49 56 45              db      "FIVE", 0, "SIX", 0, "SEVEN", 0, "EIGHT", 0, "NINE", 0
+115++ 28BA 00 53 49 58
+115++ 28BE 00 53 45 56
+115++ 28C2 45 4E 00 45
+115++ 28C6 49 47 48 54
+115++ 28CA 00 4E 49 4E
+115++ 28CE 45 00
+116++ 28D0
+117++ 28D0              ; ---- translate: the text (P+&300) to sounds with the rules ----
+118++ 28D0              translate:
+119++ 28D0 CD D0 27                 call    out_start
+120++ 28D3 FD 7E 00                 ld      a, (iy+V_P)
+121++ 28D6 C6 03                    add     a, 3
+122++ 28D8 67                       ld      h, a
+123++ 28D9 2E 02                    ld      l, 2            ; after the space at the start
+124++ 28DB              tr_loop:
+125++ 28DB 7E                       ld      a, (hl)
+126++ 28DC B7                       or      a
+127++ 28DD CA FC 27                 jp      z, out_end      ; the guard: done
+128++ 28E0 FD 75 16                 ld      (iy+V_POS), l
+129++ 28E3 FD 74 17                 ld      (iy+V_POS+1), h
+130++ 28E6                          ; its rules: A-Z, or the rest
+131++ 28E6 D6 41                    sub     "A"
+132++ 28E8 38 04                    jr      c, tr_rest
+133++ 28EA FE 1A                    cp      26
+134++ 28EC 38 02                    jr      c, tr_grp
+135++ 28EE              tr_rest:
+136++ 28EE 3E 1A                    ld      a, 26
+137++ 28F0              tr_grp:
+138++ 28F0 87                       add     a, a
+139++ 28F1 5F                       ld      e, a
+140++ 28F2 16 00                    ld      d, 0
+141++ 28F4 21 40 2C                 ld      hl, rules_groups
+142++ 28F7 19                       add     hl, de
+143++ 28F8 5E                       ld      e, (hl)
+144++ 28F9 23                       inc     hl
+145++ 28FA 56                       ld      d, (hl)
+146++ 28FB EB                       ex      de, hl          ; HL: the group's first rule
+147++ 28FC              tr_rule:
+148++ 28FC 7E                       ld      a, (hl)
+149++ 28FD FE FF                    cp      255
+150++ 28FF CA AC 29                 jp      z, tr_none
+151++ 2902                          ; its parts
+152++ 2902 FD 77 0A                 ld      (iy+V_LN), a
+153++ 2905 23                       inc     hl
+154++ 2906 FD 75 08                 ld      (iy+V_LP), l
+155++ 2909 FD 74 09                 ld      (iy+V_LP+1), h
+156++ 290C CD B6 29                 call    skip_a
+157++ 290F 7E                       ld      a, (hl)
+158++ 2910 FD 77 0D                 ld      (iy+V_MN), a
+159++ 2913 23                       inc     hl
+160++ 2914 FD 75 0B                 ld      (iy+V_MP), l
+161++ 2917 FD 74 0C                 ld      (iy+V_MP+1), h
+162++ 291A CD B6 29                 call    skip_a
+163++ 291D 7E                       ld      a, (hl)
+164++ 291E FD 77 10                 ld      (iy+V_RN), a
+165++ 2921 23                       inc     hl
+166++ 2922 FD 75 0E                 ld      (iy+V_RP), l
+167++ 2925 FD 74 0F                 ld      (iy+V_RP+1), h
+168++ 2928 CD B6 29                 call    skip_a
+169++ 292B 7E                       ld      a, (hl)
+170++ 292C FD 77 13                 ld      (iy+V_PN), a
+171++ 292F 23                       inc     hl
+172++ 2930 FD 75 11                 ld      (iy+V_PP), l
+173++ 2933 FD 74 12                 ld      (iy+V_PP+1), h
+174++ 2936 CD B6 29                 call    skip_a
+175++ 2939 FD 75 14                 ld      (iy+V_NEXT), l
+176++ 293C FD 74 15                 ld      (iy+V_NEXT+1), h
+177++ 293F                          ; MATCH at the place?
+178++ 293F FD 5E 0B                 ld      e, (iy+V_MP)
+179++ 2942 FD 56 0C                 ld      d, (iy+V_MP+1)
+180++ 2945 FD 6E 16                 ld      l, (iy+V_POS)
+181++ 2948 FD 66 17                 ld      h, (iy+V_POS+1)
+182++ 294B FD 46 0D                 ld      b, (iy+V_MN)
+183++ 294E              tr_m:
+184++ 294E 1A                       ld      a, (de)
+185++ 294F BE                       cp      (hl)
+186++ 2950 20 51                    jr      nz, tr_no
+187++ 2952 13                       inc     de
+188++ 2953 23                       inc     hl
+189++ 2954 10 F8                    djnz    tr_m
+190++ 2956                          ; RIGHT, from the place after MATCH, forwards
+191++ 2956 FD 5E 0E                 ld      e, (iy+V_RP)
+192++ 2959 FD 56 0F                 ld      d, (iy+V_RP+1)
+193++ 295C FD 46 10                 ld      b, (iy+V_RN)
+194++ 295F 0E 01                    ld      c, 1
+195++ 2961 CD BB 29                 call    ctx
+196++ 2964 30 3D                    jr      nc, tr_no
+197++ 2966                          ; LEFT, from the place before it, backwards
+198++ 2966 FD 6E 16                 ld      l, (iy+V_POS)
+199++ 2969 FD 66 17                 ld      h, (iy+V_POS+1)
+200++ 296C 2B                       dec     hl
+201++ 296D FD 5E 08                 ld      e, (iy+V_LP)
+202++ 2970 FD 56 09                 ld      d, (iy+V_LP+1)
+203++ 2973 FD 46 0A                 ld      b, (iy+V_LN)
+204++ 2976 0E FF                    ld      c, 255
+205++ 2978 CD BB 29                 call    ctx
+206++ 297B 30 26                    jr      nc, tr_no
+207++ 297D                          ; the rule: its phonemes, and on past MATCH
+208++ 297D FD 6E 11                 ld      l, (iy+V_PP)
+209++ 2980 FD 66 12                 ld      h, (iy+V_PP+1)
+210++ 2983 FD 46 13                 ld      b, (iy+V_PN)
+211++ 2986 78                       ld      a, b
+212++ 2987 B7                       or      a
+213++ 2988 28 0B                    jr      z, tr_p2
+214++ 298A              tr_p1:
+215++ 298A 7E                       ld      a, (hl)
+216++ 298B E5                       push    hl
+217++ 298C C5                       push    bc
+218++ 298D CD DD 27                 call    out_code
+219++ 2990 C1                       pop     bc
+220++ 2991 E1                       pop     hl
+221++ 2992 23                       inc     hl
+222++ 2993 10 F5                    djnz    tr_p1
+223++ 2995              tr_p2:
+224++ 2995 FD 6E 16                 ld      l, (iy+V_POS)
+225++ 2998 FD 66 17                 ld      h, (iy+V_POS+1)
+226++ 299B 7D                       ld      a, l
+227++ 299C FD 86 0D                 add     a, (iy+V_MN)
+228++ 299F 6F                       ld      l, a
+229++ 29A0 C3 DB 28                 jp      tr_loop
+230++ 29A3              tr_no:
+231++ 29A3 FD 6E 14                 ld      l, (iy+V_NEXT)
+232++ 29A6 FD 66 15                 ld      h, (iy+V_NEXT+1)
+233++ 29A9 C3 FC 28                 jp      tr_rule
+234++ 29AC              tr_none:
+235++ 29AC FD 6E 16                 ld      l, (iy+V_POS)   ; no rule: the character is skipped
+236++ 29AF FD 66 17                 ld      h, (iy+V_POS+1)
+237++ 29B2 2C                       inc     l
+238++ 29B3 C3 DB 28                 jp      tr_loop
+239++ 29B6              skip_a:
+240++ 29B6 85                       add     a, l            ; HL += A
+241++ 29B7 6F                       ld      l, a
+242++ 29B8 D0                       ret     nc
+243++ 29B9 24                       inc     h
+244++ 29BA C9                       ret
+245++ 29BB
+246++ 29BB              ; ---- ctx: does the context (DE, B characters) match at HL, stepping by C (1, 255)?
+247++ 29BB              ; Carry set if it does. It tries every way # and : can match (backtracking, as the rules mean)
+248++ 29BB              ctx:
+249++ 29BB 78                       ld      a, b
+250++ 29BC B7                       or      a
+251++ 29BD 37                       scf
+252++ 29BE C8                       ret     z
+253++ 29BF 1A                       ld      a, (de)
+254++ 29C0 FE 23                    cp      "#"
+255++ 29C2 28 47                    jr      z, cx_hash
+256++ 29C4 FE 3A                    cp      ":"
+257++ 29C6 28 4D                    jr      z, cx_colon
+258++ 29C8 FE 5E                    cp      "^"
+259++ 29CA 28 23                    jr      z, cx_cons
+260++ 29CC FE 2E                    cp      "."
+261++ 29CE 28 27                    jr      z, cx_voiced
+262++ 29D0 FE 2B                    cp      "+"
+263++ 29D2 28 2D                    jr      z, cx_front
+264++ 29D4 FE 26                    cp      "&"
+265++ 29D6 CA 5C 2A                 jp      z, cx_amp
+266++ 29D9 FE 40                    cp      "@"
+267++ 29DB CA 62 2A                 jp      z, cx_at
+268++ 29DE FE 25                    cp      "%"
+269++ 29E0 CA 68 2A                 jp      z, cx_pct
+270++ 29E3 BE                       cp      (hl)            ; anything else: itself
+271++ 29E4 20 07                    jr      nz, cx_fail
+272++ 29E6              cx_step:
+273++ 29E6 CD 12 2B                 call    step
+274++ 29E9 13                       inc     de
+275++ 29EA 05                       dec     b
+276++ 29EB 18 CE                    jr      ctx
+277++ 29ED              cx_fail:
+278++ 29ED B7                       or      a
+279++ 29EE C9                       ret
+280++ 29EF              cx_cons:
+281++ 29EF 7E                       ld      a, (hl)
+282++ 29F0 CD 42 2B                 call    is_cons
+283++ 29F3 30 F8                    jr      nc, cx_fail
+284++ 29F5 18 EF                    jr      cx_step
+285++ 29F7              cx_voiced:
+286++ 29F7 7E                       ld      a, (hl)
+287++ 29F8 CD 22 2B                 call    classes
+288++ 29FB E6 04                    and     4
+289++ 29FD 28 EE                    jr      z, cx_fail
+290++ 29FF 18 E5                    jr      cx_step
+291++ 2A01              cx_front:
+292++ 2A01 7E                       ld      a, (hl)
+293++ 2A02 CD 22 2B                 call    classes
+294++ 2A05 E6 08                    and     8
+295++ 2A07 28 E4                    jr      z, cx_fail
+296++ 2A09 18 DB                    jr      cx_step
+297++ 2A0B              ; # : one or more vowels, the most first
+298++ 2A0B              cx_hash:
+299++ 2A0B 7E                       ld      a, (hl)
+300++ 2A0C CD 3A 2B                 call    is_vowel
+301++ 2A0F 30 DC                    jr      nc, cx_fail
+302++ 2A11 3E 01                    ld      a, 1            ; the least it may take
+303++ 2A13 18 01                    jr      cx_run
+304++ 2A15              ; : : any number of consonants, the most first, none last
+305++ 2A15              cx_colon:
+306++ 2A15 AF                       xor     a
+307++ 2A16              cx_run:
+308++ 2A16 F5                       push    af              ; the least
+309++ 2A17 1A                       ld      a, (de)
+310++ 2A18 DD 6F                    ld      ixl, a          ; "#" or ":"
+311++ 2A1A D5                       push    de
+312++ 2A1B 1E 00                    ld      e, 0            ; count the run, HL after it
+313++ 2A1D              cx_cnt:
+314++ 2A1D DD 7D                    ld      a, ixl
+315++ 2A1F FE 23                    cp      "#"
+316++ 2A21 7E                       ld      a, (hl)
+317++ 2A22 20 05                    jr      nz, cx_c1
+318++ 2A24 CD 3A 2B                 call    is_vowel
+319++ 2A27 18 03                    jr      cx_c2
+320++ 2A29              cx_c1:
+321++ 2A29 CD 42 2B                 call    is_cons
+322++ 2A2C              cx_c2:
+323++ 2A2C 30 06                    jr      nc, cx_c3
+324++ 2A2E CD 12 2B                 call    step
+325++ 2A31 1C                       inc     e
+326++ 2A32 18 E9                    jr      cx_cnt
+327++ 2A34              cx_c3:
+328++ 2A34 7B                       ld      a, e
+329++ 2A35 D1                       pop     de
+330++ 2A36              cx_try:                             ; A: how many it takes; on the stack: the least
+331++ 2A36 F5                       push    af
+332++ 2A37 E5                       push    hl
+333++ 2A38 D5                       push    de
+334++ 2A39 C5                       push    bc
+335++ 2A3A 13                       inc     de
+336++ 2A3B 05                       dec     b
+337++ 2A3C CD BB 29                 call    ctx
+338++ 2A3F C1                       pop     bc
+339++ 2A40 D1                       pop     de
+340++ 2A41 E1                       pop     hl
+341++ 2A42 38 11                    jr      c, cx_ok
+342++ 2A44 F1                       pop     af
+343++ 2A45 DD 67                    ld      ixh, a          ; one fewer, unless that was the least
+344++ 2A47 F1                       pop     af
+345++ 2A48 F5                       push    af
+346++ 2A49 DD BC                    cp      ixh
+347++ 2A4B 28 0C                    jr      z, cx_none
+348++ 2A4D DD 7C                    ld      a, ixh
+349++ 2A4F 3D                       dec     a
+350++ 2A50 CD 1A 2B                 call    unstep
+351++ 2A53 18 E1                    jr      cx_try
+352++ 2A55              cx_ok:
+353++ 2A55 F1                       pop     af
+354++ 2A56 F1                       pop     af
+355++ 2A57 37                       scf
+356++ 2A58 C9                       ret
+357++ 2A59              cx_none:
+358++ 2A59 F1                       pop     af
+359++ 2A5A B7                       or      a
+360++ 2A5B C9                       ret
+361++ 2A5C
+362++ 2A5C              ; & @ % : one of a list of strings (the rules' order), each tried in turn
+363++ 2A5C              cx_amp:
+364++ 2A5C DD 21 D1 2A              ld      ix, amp_list
+365++ 2A60 18 0F                    jr      cx_alt
+366++ 2A62              cx_at:
+367++ 2A62 DD 21 E4 2A              ld      ix, at_list
+368++ 2A66 18 09                    jr      cx_alt
+369++ 2A68              cx_pct:
+370++ 2A68 CB 79                    bit     7, c            ; (only in RIGHT)
+371++ 2A6A C2 ED 29                 jp      nz, cx_fail
+372++ 2A6D DD 21 FE 2A              ld      ix, pct_list
+373++ 2A71              cx_alt:
+374++ 2A71 DD 7E 00                 ld      a, (ix+0)
+375++ 2A74 B7                       or      a
+376++ 2A75 CA ED 29                 jp      z, cx_fail
+377++ 2A78 E5                       push    hl
+378++ 2A79 CD 9F 2A                 call    has
+379++ 2A7C 30 0F                    jr      nc, cx_an
+380++ 2A7E DD E5                    push    ix
+381++ 2A80 D5                       push    de
+382++ 2A81 C5                       push    bc
+383++ 2A82 13                       inc     de
+384++ 2A83 05                       dec     b
+385++ 2A84 CD BB 29                 call    ctx
+386++ 2A87 C1                       pop     bc
+387++ 2A88 D1                       pop     de
+388++ 2A89 DD E1                    pop     ix
+389++ 2A8B 38 0F                    jr      c, cx_aok
+390++ 2A8D              cx_an:
+391++ 2A8D E1                       pop     hl
+392++ 2A8E DD 7E 00                 ld      a, (ix+0)
+393++ 2A91 3C                       inc     a
+394++ 2A92 DD 85                    add     a, ixl
+395++ 2A94 DD 6F                    ld      ixl, a
+396++ 2A96 30 D9                    jr      nc, cx_alt
+397++ 2A98 DD 24                    inc     ixh
+398++ 2A9A 18 D5                    jr      cx_alt
+399++ 2A9C              cx_aok:
+400++ 2A9C E1                       pop     hl
+401++ 2A9D 37                       scf
+402++ 2A9E C9                       ret
+403++ 2A9F              ; has: is the string at IX (length, characters) in the text at HL, going C's way (backwards: it
+404++ 2A9F              ; ends at HL)? Carry set and HL past it if so, else HL kept
+405++ 2A9F              has:
+406++ 2A9F C5                       push    bc
+407++ 2AA0 D5                       push    de
+408++ 2AA1 E5                       push    hl
+409++ 2AA2 DD 46 00                 ld      b, (ix+0)
+410++ 2AA5 DD E5                    push    ix
+411++ 2AA7 D1                       pop     de
+412++ 2AA8 13                       inc     de
+413++ 2AA9 CB 79                    bit     7, c
+414++ 2AAB 20 0A                    jr      nz, has_b
+415++ 2AAD              has_f:
+416++ 2AAD 1A                       ld      a, (de)
+417++ 2AAE BE                       cp      (hl)
+418++ 2AAF 20 1B                    jr      nz, has_no
+419++ 2AB1 13                       inc     de
+420++ 2AB2 23                       inc     hl
+421++ 2AB3 10 F8                    djnz    has_f
+422++ 2AB5 18 0F                    jr      has_yes
+423++ 2AB7              has_b:
+424++ 2AB7 78                       ld      a, b            ; from its last character backwards
+425++ 2AB8 3D                       dec     a
+426++ 2AB9 83                       add     a, e
+427++ 2ABA 5F                       ld      e, a
+428++ 2ABB 30 01                    jr      nc, has_b1
+429++ 2ABD 14                       inc     d
+430++ 2ABE              has_b1:
+431++ 2ABE 1A                       ld      a, (de)
+432++ 2ABF BE                       cp      (hl)
+433++ 2AC0 20 0A                    jr      nz, has_no
+434++ 2AC2 1B                       dec     de
+435++ 2AC3 2B                       dec     hl
+436++ 2AC4 10 F8                    djnz    has_b1
+437++ 2AC6              has_yes:
+438++ 2AC6 33                       inc     sp
+439++ 2AC7 33                       inc     sp
+440++ 2AC8 D1                       pop     de
+441++ 2AC9 C1                       pop     bc
+442++ 2ACA 37                       scf
+443++ 2ACB C9                       ret
+444++ 2ACC              has_no:
+445++ 2ACC E1                       pop     hl
+446++ 2ACD D1                       pop     de
+447++ 2ACE C1                       pop     bc
+448++ 2ACF B7                       or      a
+449++ 2AD0 C9                       ret
+450++ 2AD1 01 53 01 43  amp_list:   db      1, "S", 1, "C", 1, "G", 1, "Z", 1, "X", 1, "J", 2, "CH", 2, "SH", 0
+450++ 2AD5 01 47 01 5A
+450++ 2AD9 01 58 01 4A
+450++ 2ADD 02 43 48 02
+450++ 2AE1 53 48 00
+451++ 2AE4 01 54 01 53  at_list:    db      1, "T", 1, "S", 1, "R", 1, "D", 1, "L", 1, "Z", 1, "N", 1, "J"
+451++ 2AE8 01 52 01 44
+451++ 2AEC 01 4C 01 5A
+451++ 2AF0 01 4E 01 4A
+452++ 2AF4 02 54 48 02              db      2, "TH", 2, "CH", 2, "SH", 0
+452++ 2AF8 43 48 02 53
+452++ 2AFC 48 00
+453++ 2AFE 02 45 52 01  pct_list:   db      2, "ER", 1, "E", 2, "ES", 2, "ED", 3, "ING", 3, "ELY", 0
+453++ 2B02 45 02 45 53
+453++ 2B06 02 45 44 03
+453++ 2B0A 49 4E 47 03
+453++ 2B0E 45 4C 59 00
+454++ 2B12
+455++ 2B12              step:
+456++ 2B12 CB 79                    bit     7, c
+457++ 2B14 20 02                    jr      nz, step_b
+458++ 2B16 23                       inc     hl
+459++ 2B17 C9                       ret
+460++ 2B18              step_b:
+461++ 2B18 2B                       dec     hl
+462++ 2B19 C9                       ret
+463++ 2B1A              unstep:
+464++ 2B1A CB 79                    bit     7, c
+465++ 2B1C 20 02                    jr      nz, unstep_b
+466++ 2B1E 2B                       dec     hl
+467++ 2B1F C9                       ret
+468++ 2B20              unstep_b:
+469++ 2B20 23                       inc     hl
+470++ 2B21 C9                       ret
+471++ 2B22
+472++ 2B22              ; classes: A -> its classes (1 vowel, 2 consonant, 4 voiced consonant, 8 E I Y), 0 if no letter
+473++ 2B22              classes:
+474++ 2B22 FE 41                    cp      "A"
+475++ 2B24 38 12                    jr      c, cl_none
+476++ 2B26 FE 5B                    cp      "Z" + 1
+477++ 2B28 30 0E                    jr      nc, cl_none
+478++ 2B2A E5                       push    hl
+479++ 2B2B D6 41                    sub     "A"
+480++ 2B2D 21 4A 2B                 ld      hl, class_tab
+481++ 2B30 85                       add     a, l
+482++ 2B31 6F                       ld      l, a
+483++ 2B32 30 01                    jr      nc, cl_1
+484++ 2B34 24                       inc     h
+485++ 2B35              cl_1:
+486++ 2B35 7E                       ld      a, (hl)
+487++ 2B36 E1                       pop     hl
+488++ 2B37 C9                       ret
+489++ 2B38              cl_none:
+490++ 2B38 AF                       xor     a
+491++ 2B39 C9                       ret
+492++ 2B3A              is_vowel:
+493++ 2B3A CD 22 2B                 call    classes
+494++ 2B3D E6 01                    and     1
+495++ 2B3F C8                       ret     z
+496++ 2B40 37                       scf
+497++ 2B41 C9                       ret
+498++ 2B42              is_cons:
+499++ 2B42 CD 22 2B                 call    classes
+500++ 2B45 E6 02                    and     2
+501++ 2B47 C8                       ret     z
+502++ 2B48 37                       scf
+503++ 2B49 C9                       ret
+504++ 2B4A              ;                     A  B  C  D  E   F  G  H  I   J  K  L  M  N  O  P  Q  R  S  T  U  V  W  X  Y   Z
+505++ 2B4A 01 06 02 06  class_tab:  db        1, 6, 2, 6, 9,  2, 6, 2, 9,  6, 2, 6, 6, 6, 1, 2, 2, 6, 2, 2, 1, 6, 6, 2, 9,  6
+505++ 2B4E 09 02 06 02
+505++ 2B52 09 06 02 06
+505++ 2B56 06 06 01 02
+505++ 2B5A 02 06 02 02
+505++ 2B5E 01 06 06 02
+505++ 2B62 09 06
+506++ 2B64
+507++ 2B64              ; ---- phonemes: |SAYP's text (P+&300) to sounds: ARPAbet names between spaces; , and . pauses
+508++ 2B64              phonemes:
+509++ 2B64 CD D0 27                 call    out_start
+510++ 2B67 FD 7E 00                 ld      a, (iy+V_P)
+511++ 2B6A C6 03                    add     a, 3
+512++ 2B6C 67                       ld      h, a
+513++ 2B6D 2E 01                    ld      l, 1
+514++ 2B6F              ph_loop:
+515++ 2B6F 7E                       ld      a, (hl)
+516++ 2B70 B7                       or      a
+517++ 2B71 CA FC 27                 jp      z, out_end
+518++ 2B74 FE 20                    cp      " "
+519++ 2B76 20 03                    jr      nz, ph_1
+520++ 2B78 2C                       inc     l
+521++ 2B79 18 F4                    jr      ph_loop
+522++ 2B7B              ph_1:
+523++ 2B7B FE 2C                    cp      ","
+524++ 2B7D 06 2A                    ld      b, PH_COMMA
+525++ 2B7F 28 4A                    jr      z, ph_pause
+526++ 2B81 FE 2E                    cp      "."
+527++ 2B83 06 2B                    ld      b, PH_STOP
+528++ 2B85 28 44                    jr      z, ph_pause
+529++ 2B87 FE 3F                    cp      "?"
+530++ 2B89 06 2C                    ld      b, PH_ASK
+531++ 2B8B 28 3E                    jr      z, ph_pause
+532++ 2B8D                          ; a name: up to the next space; look it up
+533++ 2B8D E5                       push    hl
+534++ 2B8E 11 D4 2B                 ld      de, ph_names
+535++ 2B91 0E 00                    ld      c, 0            ; the code
+536++ 2B93              ph_find:
+537++ 2B93 E1                       pop     hl
+538++ 2B94 E5                       push    hl
+539++ 2B95 1A                       ld      a, (de)
+540++ 2B96 B7                       or      a
+541++ 2B97 28 26                    jr      z, ph_unknown
+542++ 2B99              ph_cmp:
+543++ 2B99 1A                       ld      a, (de)
+544++ 2B9A B7                       or      a
+545++ 2B9B 28 07                    jr      z, ph_end_name
+546++ 2B9D BE                       cp      (hl)
+547++ 2B9E 20 17                    jr      nz, ph_skip
+548++ 2BA0 13                       inc     de
+549++ 2BA1 23                       inc     hl
+550++ 2BA2 18 F5                    jr      ph_cmp
+551++ 2BA4              ph_end_name:
+552++ 2BA4 7E                       ld      a, (hl)         ; the name must end here
+553++ 2BA5 FE 20                    cp      " "
+554++ 2BA7 20 0A                    jr      nz, ph_skip0
+555++ 2BA9 79                       ld      a, c
+556++ 2BAA E5                       push    hl
+557++ 2BAB CD DD 27                 call    out_code
+558++ 2BAE E1                       pop     hl
+559++ 2BAF 33                       inc     sp
+560++ 2BB0 33                       inc     sp
+561++ 2BB1 18 BC                    jr      ph_loop
+562++ 2BB3              ph_skip0:
+563++ 2BB3 13                       inc     de
+564++ 2BB4 0C                       inc     c
+565++ 2BB5 18 DC                    jr      ph_find
+566++ 2BB7              ph_skip:
+567++ 2BB7 1A                       ld      a, (de)
+568++ 2BB8 13                       inc     de
+569++ 2BB9 B7                       or      a
+570++ 2BBA 20 FB                    jr      nz, ph_skip
+571++ 2BBC 0C                       inc     c
+572++ 2BBD 18 D4                    jr      ph_find
+573++ 2BBF              ph_unknown:
+574++ 2BBF E1                       pop     hl              ; not a name: skipped to the next space
+575++ 2BC0              ph_u1:
+576++ 2BC0 7E                       ld      a, (hl)
+577++ 2BC1 B7                       or      a
+578++ 2BC2 28 AB                    jr      z, ph_loop
+579++ 2BC4 FE 20                    cp      " "
+580++ 2BC6 28 A7                    jr      z, ph_loop
+581++ 2BC8 2C                       inc     l
+582++ 2BC9 18 F5                    jr      ph_u1
+583++ 2BCB              ph_pause:
+584++ 2BCB 78                       ld      a, b
+585++ 2BCC E5                       push    hl
+586++ 2BCD CD DD 27                 call    out_code
+587++ 2BD0 E1                       pop     hl
+588++ 2BD1 2C                       inc     l
+589++ 2BD2 18 9B                    jr      ph_loop
+590++ 2BD4 41 41 00 41  ph_names:   db      "AA", 0, "AE", 0, "AH", 0, "AO", 0, "AW", 0, "AX", 0, "AY", 0, "EH", 0
+590++ 2BD8 45 00 41 48
+590++ 2BDC 00 41 4F 00
+590++ 2BE0 41 57 00 41
+590++ 2BE4 58 00 41 59
+590++ 2BE8 00 45 48 00
+591++ 2BEC 45 52 00 45              db      "ER", 0, "EY", 0, "IH", 0, "IY", 0, "OW", 0, "OY", 0, "UH", 0, "UW", 0
+591++ 2BF0 59 00 49 48
+591++ 2BF4 00 49 59 00
+591++ 2BF8 4F 57 00 4F
+591++ 2BFC 59 00 55 48
+591++ 2C00 00 55 57 00
+592++ 2C04 42 00 43 48              db      "B", 0, "CH", 0, "D", 0, "DH", 0, "F", 0, "G", 0, "HH", 0, "JH", 0
+592++ 2C08 00 44 00 44
+592++ 2C0C 48 00 46 00
+592++ 2C10 47 00 48 48
+592++ 2C14 00 4A 48 00
+593++ 2C18 4B 00 4C 00              db      "K", 0, "L", 0, "M", 0, "N", 0, "NX", 0, "P", 0, "R", 0, "S", 0
+593++ 2C1C 4D 00 4E 00
+593++ 2C20 4E 58 00 50
+593++ 2C24 00 52 00 53
+593++ 2C28 00
+594++ 2C29 53 48 00 54              db      "SH", 0, "T", 0, "TH", 0, "V", 0, "W", 0, "WH", 0, "Y", 0, "Z", 0, "ZH", 0
+594++ 2C2D 00 54 48 00
+594++ 2C31 56 00 57 00
+594++ 2C35 57 48 00 59
+594++ 2C39 00 5A 00 5A
+594++ 2C3D 48 00
+595++ 2C3F 00                       db      0
+596++ 2C40
+# file closed: core.asm
+102+  2C40
+# file closed: v3front.asm
+482   2C40                          include "../build/gen/rules.inc"
+# file opened: rules.inc
+  1+  2C40              ; build/gen/rules.inc - made by tools/mkrules.js (as tools/mkspeech.js makes it) from assets/nrl_rules.json (329 rules)
+  2+  2C40              PH_WORD EQU 41
+  3+  2C40              PH_COMMA EQU 42
+  4+  2C40              PH_STOP EQU 43
+  5+  2C40              PH_ASK EQU 44
+  6+  2C40              rules_groups:
+  7+  2C40 76 2C                    dw rules_body+0
+  8+  2C42 B8 2D                    dw rules_body+322
+  9+  2C44 FB 2D                    dw rules_body+389
+ 10+  2C46 58 2E                    dw rules_body+482
+ 11+  2C48 C2 2E                    dw rules_body+588
+ 12+  2C4A 05 30                    dw rules_body+911
+ 13+  2C4C 16 30                    dw rules_body+928
+ 14+  2C4E 72 30                    dw rules_body+1020
+ 15+  2C50 AA 30                    dw rules_body+1076
+ 16+  2C52 A8 31                    dw rules_body+1330
+ 17+  2C54 AF 31                    dw rules_body+1337
+ 18+  2C56 BD 31                    dw rules_body+1351
+ 19+  2C58 EA 31                    dw rules_body+1396
+ 20+  2C5A FB 31                    dw rules_body+1413
+ 21+  2C5C 44 32                    dw rules_body+1486
+ 22+  2C5E 06 34                    dw rules_body+1936
+ 23+  2C60 33 34                    dw rules_body+1981
+ 24+  2C62 4E 34                    dw rules_body+2008
+ 25+  2C64 60 34                    dw rules_body+2026
+ 26+  2C66 41 35                    dw rules_body+2251
+ 27+  2C68 5F 36                    dw rules_body+2537
+ 28+  2C6A E1 36                    dw rules_body+2667
+ 29+  2C6C F3 36                    dw rules_body+2685
+ 30+  2C6E 64 37                    dw rules_body+2798
+ 31+  2C70 6C 37                    dw rules_body+2806
+ 32+  2C72 D7 37                    dw rules_body+2913
+ 33+  2C74 DE 37                    dw rules_body+2920
+ 34+  2C76              rules_body:
+ 35+  2C76 00 01 41 01              db 0,1,65,1,32,1,5,1,32,3,65,82,69,1,32,2
+ 35+  2C7A 20 01 05 01
+ 35+  2C7E 20 03 41 52
+ 35+  2C82 45 01 20 02
+ 36+  2C86 00 1E 01 20              db 0,30,1,32,2,65,82,1,79,2,5,30,0,2,65,82
+ 36+  2C8A 02 41 52 01
+ 36+  2C8E 4F 02 05 1E
+ 36+  2C92 00 02 41 52
+ 37+  2C96 01 23 02 07              db 1,35,2,7,30,2,94,32,2,65,83,1,35,2,9,31
+ 37+  2C9A 1E 02 5E 20
+ 37+  2C9E 02 41 53 01
+ 37+  2CA2 23 02 09 1F
+ 38+  2CA6 00 01 41 02              db 0,1,65,2,87,65,1,5,0,2,65,87,0,1,3,2
+ 38+  2CAA 57 41 01 05
+ 38+  2CAE 00 02 41 57
+ 38+  2CB2 00 01 03 02
+ 39+  2CB6 3A 20 03 41              db 58,32,3,65,78,89,0,3,7,27,11,0,1,65,3,94
+ 39+  2CBA 4E 59 00 03
+ 39+  2CBE 07 1B 0B 00
+ 39+  2CC2 01 41 03 5E
+ 40+  2CC6 2B 23 01 09              db 43,35,1,9,2,58,35,4,65,76,76,89,0,3,5,25
+ 40+  2CCA 02 3A 23 04
+ 40+  2CCE 41 4C 4C 59
+ 40+  2CD2 00 03 05 19
+ 41+  2CD6 0B 01 20 02              db 11,1,32,2,65,76,1,35,2,5,25,0,5,65,71,65
+ 41+  2CDA 41 4C 01 23
+ 41+  2CDE 02 05 19 00
+ 41+  2CE2 05 41 47 41
+ 42+  2CE6 49 4E 00 04              db 73,78,0,4,5,21,7,27,2,58,35,2,65,71,1,69
+ 42+  2CEA 05 15 07 1B
+ 42+  2CEE 02 3A 23 02
+ 42+  2CF2 41 47 01 45
+ 43+  2CF6 02 0A 17 00              db 2,10,23,0,1,65,4,94,43,58,35,1,1,2,58,32
+ 43+  2CFA 01 41 04 5E
+ 43+  2CFE 2B 3A 23 01
+ 43+  2D02 01 02 3A 20
+ 44+  2D06 01 41 03 5E              db 1,65,3,94,43,32,1,9,0,1,65,2,94,37,1,9
+ 44+  2D0A 2B 20 01 09
+ 44+  2D0E 00 01 41 02
+ 44+  2D12 5E 25 01 09
+ 45+  2D16 01 20 03 41              db 1,32,3,65,82,82,0,2,5,30,0,3,65,82,82,0
+ 45+  2D1A 52 52 00 02
+ 45+  2D1E 05 1E 00 03
+ 45+  2D22 41 52 52 00
+ 46+  2D26 02 01 1E 02              db 2,1,30,2,58,32,2,65,82,1,32,2,0,30,0,2
+ 46+  2D2A 3A 20 02 41
+ 46+  2D2E 52 01 20 02
+ 46+  2D32 00 1E 00 02
+ 47+  2D36 41 52 01 20              db 65,82,1,32,1,8,0,2,65,82,0,2,0,30,0,3
+ 47+  2D3A 01 08 00 02
+ 47+  2D3E 41 52 00 02
+ 47+  2D42 00 1E 00 03
+ 48+  2D46 41 49 52 00              db 65,73,82,0,2,7,30,0,2,65,73,0,1,9,0,2
+ 48+  2D4A 02 07 1E 00
+ 48+  2D4E 02 41 49 00
+ 48+  2D52 01 09 00 02
+ 49+  2D56 41 59 00 01              db 65,89,0,1,9,0,2,65,85,0,1,3,2,58,35,2
+ 49+  2D5A 09 00 02 41
+ 49+  2D5E 55 00 01 03
+ 49+  2D62 02 3A 23 02
+ 50+  2D66 41 4C 01 20              db 65,76,1,32,2,5,25,2,58,35,3,65,76,83,1,32
+ 50+  2D6A 02 05 19 02
+ 50+  2D6E 3A 23 03 41
+ 50+  2D72 4C 53 01 20
+ 51+  2D76 03 05 19 27              db 3,5,25,39,0,3,65,76,75,0,2,3,24,0,2,65
+ 51+  2D7A 00 03 41 4C
+ 51+  2D7E 4B 00 02 03
+ 51+  2D82 18 00 02 41
+ 52+  2D86 4C 01 5E 02              db 76,1,94,2,3,25,2,58,32,4,65,66,76,69,0,4
+ 52+  2D8A 03 19 02 3A
+ 52+  2D8E 20 04 41 42
+ 52+  2D92 4C 45 00 04
+ 53+  2D96 09 10 05 19              db 9,16,5,25,0,4,65,66,76,69,0,4,5,16,5,25
+ 53+  2D9A 00 04 41 42
+ 53+  2D9E 4C 45 00 04
+ 53+  2DA2 05 10 05 19
+ 54+  2DA6 00 03 41 4E              db 0,3,65,78,71,1,43,3,9,27,23,0,1,65,0,1
+ 54+  2DAA 47 01 2B 03
+ 54+  2DAE 09 1B 17 00
+ 54+  2DB2 01 41 00 01
+ 55+  2DB6 01 FF 01 20              db 1,255,1,32,2,66,69,2,94,35,2,16,10,0,5,66
+ 55+  2DBA 02 42 45 02
+ 55+  2DBE 5E 23 02 10
+ 55+  2DC2 0A 00 05 42
+ 56+  2DC6 45 49 4E 47              db 69,73,78,71,0,4,16,11,10,28,1,32,4,66,79,84
+ 56+  2DCA 00 04 10 0B
+ 56+  2DCE 0A 1C 01 20
+ 56+  2DD2 04 42 4F 54
+ 57+  2DD6 48 01 20 03              db 72,1,32,3,16,12,34,1,32,3,66,85,83,1,35,3
+ 57+  2DDA 10 0C 22 01
+ 57+  2DDE 20 03 42 55
+ 57+  2DE2 53 01 23 03
+ 58+  2DE6 10 0A 27 00              db 16,10,39,0,4,66,85,73,76,0,3,16,10,25,0,1
+ 58+  2DEA 04 42 55 49
+ 58+  2DEE 4C 00 03 10
+ 58+  2DF2 0A 19 00 01
+ 59+  2DF6 42 00 01 10              db 66,0,1,16,255,1,32,2,67,72,1,94,1,24,2,69
+ 59+  2DFA FF 01 20 02
+ 59+  2DFE 43 48 01 5E
+ 59+  2E02 01 18 02 45
+ 60+  2E06 5E 02 43 48              db 94,2,67,72,0,1,24,0,2,67,72,0,1,17,2,83
+ 60+  2E0A 00 01 18 00
+ 60+  2E0E 02 43 48 00
+ 60+  2E12 01 11 02 53
+ 61+  2E16 20 02 43 49              db 32,2,67,73,1,35,2,31,6,0,2,67,73,1,65,1
+ 61+  2E1A 01 23 02 1F
+ 61+  2E1E 06 00 02 43
+ 61+  2E22 49 01 41 01
+ 62+  2E26 20 00 02 43              db 32,0,2,67,73,1,79,1,32,0,2,67,73,2,69,78
+ 62+  2E2A 49 01 4F 01
+ 62+  2E2E 20 00 02 43
+ 62+  2E32 49 02 45 4E
+ 63+  2E36 01 20 00 01              db 1,32,0,1,67,1,43,1,31,0,2,67,75,0,1,24
+ 63+  2E3A 43 01 2B 01
+ 63+  2E3E 1F 00 02 43
+ 63+  2E42 4B 00 01 18
+ 64+  2E46 00 03 43 4F              db 0,3,67,79,77,1,37,3,24,2,26,0,1,67,0,1
+ 64+  2E4A 4D 01 25 03
+ 64+  2E4E 18 02 1A 00
+ 64+  2E52 01 43 00 01
+ 65+  2E56 18 FF 02 3A              db 24,255,2,58,35,3,68,69,68,1,32,3,18,10,18,2
+ 65+  2E5A 23 03 44 45
+ 65+  2E5E 44 01 20 03
+ 65+  2E62 12 0A 12 02
+ 66+  2E66 45 2E 01 44              db 69,46,1,68,1,32,1,18,4,69,58,94,35,1,68,1
+ 66+  2E6A 01 20 01 12
+ 66+  2E6E 04 45 3A 5E
+ 66+  2E72 23 01 44 01
+ 67+  2E76 20 01 21 01              db 32,1,33,1,32,2,68,69,2,94,35,2,18,10,1,32
+ 67+  2E7A 20 02 44 45
+ 67+  2E7E 02 5E 23 02
+ 67+  2E82 12 0A 01 20
+ 68+  2E86 02 44 4F 01              db 2,68,79,1,32,2,18,15,1,32,4,68,79,69,83,0
+ 68+  2E8A 20 02 12 0F
+ 68+  2E8E 01 20 04 44
+ 68+  2E92 4F 45 53 00
+ 69+  2E96 03 12 02 27              db 3,18,2,39,1,32,5,68,79,73,78,71,0,4,18,15
+ 69+  2E9A 01 20 05 44
+ 69+  2E9E 4F 49 4E 47
+ 69+  2EA2 00 04 12 0F
+ 70+  2EA6 0A 1C 01 20              db 10,28,1,32,3,68,79,87,0,2,18,4,0,2,68,85
+ 70+  2EAA 03 44 4F 57
+ 70+  2EAE 00 02 12 04
+ 70+  2EB2 00 02 44 55
+ 71+  2EB6 01 41 02 17              db 1,65,2,23,15,0,1,68,0,1,18,255,2,58,35,1
+ 71+  2EBA 0F 00 01 44
+ 71+  2EBE 00 01 12 FF
+ 71+  2EC2 02 3A 23 01
+ 72+  2EC6 45 01 20 00              db 69,1,32,0,4,58,94,32,39,1,69,1,32,0,2,58
+ 72+  2ECA 04 3A 5E 20
+ 72+  2ECE 27 01 45 01
+ 72+  2ED2 20 00 02 3A
+ 73+  2ED6 20 01 45 01              db 32,1,69,1,32,1,11,1,35,2,69,68,1,32,1,18
+ 73+  2EDA 20 01 0B 01
+ 73+  2EDE 23 02 45 44
+ 73+  2EE2 01 20 01 12
+ 74+  2EE6 02 3A 23 01              db 2,58,35,1,69,2,68,32,0,0,2,69,86,2,69,82
+ 74+  2EEA 45 02 44 20
+ 74+  2EEE 00 00 02 45
+ 74+  2EF2 56 02 45 52
+ 75+  2EF6 02 07 23 00              db 2,7,35,0,1,69,2,94,37,1,11,0,3,69,82,73
+ 75+  2EFA 01 45 02 5E
+ 75+  2EFE 25 01 0B 00
+ 75+  2F02 03 45 52 49
+ 76+  2F06 01 23 03 0B              db 1,35,3,11,30,11,0,3,69,82,73,0,3,7,30,10
+ 76+  2F0A 1E 0B 00 03
+ 76+  2F0E 45 52 49 00
+ 76+  2F12 03 07 1E 0A
+ 77+  2F16 02 3A 23 02              db 2,58,35,2,69,82,1,35,1,8,0,2,69,82,1,35
+ 77+  2F1A 45 52 01 23
+ 77+  2F1E 01 08 00 02
+ 77+  2F22 45 52 01 23
+ 78+  2F26 02 07 1E 00              db 2,7,30,0,2,69,82,0,1,8,1,32,4,69,86,69
+ 78+  2F2A 02 45 52 00
+ 78+  2F2E 01 08 01 20
+ 78+  2F32 04 45 56 45
+ 79+  2F36 4E 00 04 0B              db 78,0,4,11,35,7,27,2,58,35,1,69,1,87,0,1
+ 79+  2F3A 23 07 1B 02
+ 79+  2F3E 3A 23 01 45
+ 79+  2F42 01 57 00 01
+ 80+  2F46 40 02 45 57              db 64,2,69,87,0,1,15,0,2,69,87,0,2,38,15,0
+ 80+  2F4A 00 01 0F 00
+ 80+  2F4E 02 45 57 00
+ 80+  2F52 02 26 0F 00
+ 81+  2F56 01 45 01 4F              db 1,69,1,79,1,11,3,38,58,35,2,69,83,1,32,2
+ 81+  2F5A 01 0B 03 26
+ 81+  2F5E 3A 23 02 45
+ 81+  2F62 53 01 20 02
+ 82+  2F66 0A 27 02 3A              db 10,39,2,58,35,1,69,2,83,32,0,2,58,35,3,69
+ 82+  2F6A 23 01 45 02
+ 82+  2F6E 53 20 00 02
+ 82+  2F72 3A 23 03 45
+ 83+  2F76 4C 59 01 20              db 76,89,1,32,2,25,11,2,58,35,5,69,77,69,78,84
+ 83+  2F7A 02 19 0B 02
+ 83+  2F7E 3A 23 05 45
+ 83+  2F82 4D 45 4E 54
+ 84+  2F86 00 04 1A 07              db 0,4,26,7,27,33,0,4,69,70,85,76,0,3,20,14
+ 84+  2F8A 1B 21 00 04
+ 84+  2F8E 45 46 55 4C
+ 84+  2F92 00 03 14 0E
+ 85+  2F96 19 00 02 45              db 25,0,2,69,69,0,1,11,0,4,69,65,82,78,0,2
+ 85+  2F9A 45 00 01 0B
+ 85+  2F9E 00 04 45 41
+ 85+  2FA2 52 4E 00 02
+ 86+  2FA6 08 1B 01 20              db 8,27,1,32,3,69,65,82,1,94,1,8,0,3,69,65
+ 86+  2FAA 03 45 41 52
+ 86+  2FAE 01 5E 01 08
+ 86+  2FB2 00 03 45 41
+ 87+  2FB6 44 00 02 07              db 68,0,2,7,18,2,58,35,2,69,65,1,32,2,11,5
+ 87+  2FBA 12 02 3A 23
+ 87+  2FBE 02 45 41 01
+ 87+  2FC2 20 02 0B 05
+ 88+  2FC6 00 02 45 41              db 0,2,69,65,2,83,85,1,7,0,2,69,65,0,1,11
+ 88+  2FCA 02 53 55 01
+ 88+  2FCE 07 00 02 45
+ 88+  2FD2 41 00 01 0B
+ 89+  2FD6 00 04 45 49              db 0,4,69,73,71,72,0,1,9,0,2,69,73,0,1,11
+ 89+  2FDA 47 48 00 01
+ 89+  2FDE 09 00 02 45
+ 89+  2FE2 49 00 01 0B
+ 90+  2FE6 01 20 03 45              db 1,32,3,69,89,69,0,1,6,0,2,69,89,0,1,11
+ 90+  2FEA 59 45 00 01
+ 90+  2FEE 06 00 02 45
+ 90+  2FF2 59 00 01 0B
+ 91+  2FF6 00 02 45 55              db 0,2,69,85,0,2,38,15,0,1,69,0,1,7,255,0
+ 91+  2FFA 00 02 26 0F
+ 91+  2FFE 00 01 45 00
+ 91+  3002 01 07 FF 00
+ 92+  3006 03 46 55 4C              db 3,70,85,76,0,3,20,14,25,0,1,70,0,1,20,255
+ 92+  300A 00 03 14 0E
+ 92+  300E 19 00 01 46
+ 92+  3012 00 01 14 FF
+ 93+  3016 00 03 47 49              db 0,3,71,73,86,0,3,21,10,35,1,32,1,71,2,73
+ 93+  301A 56 00 03 15
+ 93+  301E 0A 23 01 20
+ 93+  3022 01 47 02 49
+ 94+  3026 5E 01 15 00              db 94,1,21,0,2,71,69,1,84,2,21,7,2,85,83,4
+ 94+  302A 02 47 45 01
+ 94+  302E 54 02 15 07
+ 94+  3032 02 55 53 04
+ 95+  3036 47 47 45 53              db 71,71,69,83,0,4,21,23,7,31,0,2,71,71,0,1
+ 95+  303A 00 04 15 17
+ 95+  303E 07 1F 00 02
+ 95+  3042 47 47 00 01
+ 96+  3046 15 03 23 42              db 21,3,35,66,32,1,71,0,1,21,0,1,71,1,43,1
+ 96+  304A 20 01 47 00
+ 96+  304E 01 15 00 01
+ 96+  3052 47 01 2B 01
+ 97+  3056 17 00 05 47              db 23,0,5,71,82,69,65,84,0,4,21,30,9,33,1,35
+ 97+  305A 52 45 41 54
+ 97+  305E 00 04 15 1E
+ 97+  3062 09 21 01 23
+ 98+  3066 02 47 48 00              db 2,71,72,0,0,0,1,71,0,1,21,255,1,32,3,72
+ 98+  306A 00 00 01 47
+ 98+  306E 00 01 15 FF
+ 98+  3072 01 20 03 48
+ 99+  3076 41 56 00 03              db 65,86,0,3,22,1,35,1,32,4,72,69,82,69,0,3
+ 99+  307A 16 01 23 01
+ 99+  307E 20 04 48 45
+ 99+  3082 52 45 00 03
+100+  3086 16 0B 1E 01              db 22,11,30,1,32,4,72,79,85,82,0,2,4,8,0,3
+100+  308A 20 04 48 4F
+100+  308E 55 52 00 02
+100+  3092 04 08 00 03
+101+  3096 48 4F 57 00              db 72,79,87,0,2,22,4,0,1,72,1,35,1,22,0,1
+101+  309A 02 16 04 00
+101+  309E 01 48 01 23
+101+  30A2 01 16 00 01
+102+  30A6 48 00 00 FF              db 72,0,0,255,1,32,2,73,78,0,2,10,27,1,32,1
+102+  30AA 01 20 02 49
+102+  30AE 4E 00 02 0A
+102+  30B2 1B 01 20 01
+103+  30B6 49 01 20 01              db 73,1,32,1,6,0,2,73,78,1,68,2,6,27,0,3
+103+  30BA 06 00 02 49
+103+  30BE 4E 01 44 02
+103+  30C2 06 1B 00 03
+104+  30C6 49 45 52 00              db 73,69,82,0,2,11,8,3,82,58,35,3,73,69,68,1
+104+  30CA 02 0B 08 03
+104+  30CE 52 3A 23 03
+104+  30D2 49 45 44 01
+105+  30D6 20 02 0B 12              db 32,2,11,18,0,3,73,69,68,1,32,2,6,18,0,3
+105+  30DA 00 03 49 45
+105+  30DE 44 01 20 02
+105+  30E2 06 12 00 03
+106+  30E6 49 45 4E 00              db 73,69,78,0,3,11,7,27,0,2,73,69,1,84,2,6
+106+  30EA 03 0B 07 1B
+106+  30EE 00 02 49 45
+106+  30F2 01 54 02 06
+107+  30F6 07 02 3A 20              db 7,2,58,32,1,73,1,37,1,6,0,1,73,1,37,1
+107+  30FA 01 49 01 25
+107+  30FE 01 06 00 01
+107+  3102 49 01 25 01
+108+  3106 0B 00 02 49              db 11,0,2,73,69,0,1,11,0,1,73,4,94,43,58,35
+108+  310A 45 00 01 0B
+108+  310E 00 01 49 04
+108+  3112 5E 2B 3A 23
+109+  3116 01 0A 00 02              db 1,10,0,2,73,82,1,35,2,6,30,0,2,73,90,1
+109+  311A 49 52 01 23
+109+  311E 02 06 1E 00
+109+  3122 02 49 5A 01
+110+  3126 25 02 06 27              db 37,2,6,39,0,2,73,83,1,37,2,6,39,0,1,73
+110+  312A 00 02 49 53
+110+  312E 01 25 02 06
+110+  3132 27 00 01 49
+111+  3136 02 44 25 01              db 2,68,37,1,6,2,94,43,1,73,2,94,43,1,10,0
+111+  313A 06 02 5E 2B
+111+  313E 01 49 02 5E
+111+  3142 2B 01 0A 00
+112+  3146 01 49 02 54              db 1,73,2,84,37,1,6,3,58,94,35,1,73,2,94,43
+112+  314A 25 01 06 03
+112+  314E 3A 5E 23 01
+112+  3152 49 02 5E 2B
+113+  3156 01 0A 00 01              db 1,10,0,1,73,2,94,43,1,6,0,2,73,82,0,1
+113+  315A 49 02 5E 2B
+113+  315E 01 06 00 02
+113+  3162 49 52 00 01
+114+  3166 08 00 03 49              db 8,0,3,73,71,72,0,1,6,0,3,73,76,68,0,3
+114+  316A 47 48 00 01
+114+  316E 06 00 03 49
+114+  3172 4C 44 00 03
+115+  3176 06 19 12 00              db 6,25,18,0,3,73,71,78,1,32,2,6,27,0,3,73
+115+  317A 03 49 47 4E
+115+  317E 01 20 02 06
+115+  3182 1B 00 03 49
+116+  3186 47 4E 01 5E              db 71,78,1,94,2,6,27,0,3,73,71,78,1,37,2,6
+116+  318A 02 06 1B 00
+116+  318E 03 49 47 4E
+116+  3192 01 25 02 06
+117+  3196 1B 00 04 49              db 27,0,4,73,81,85,69,0,2,11,24,0,1,73,0,1
+117+  319A 51 55 45 00
+117+  319E 02 0B 18 00
+117+  31A2 01 49 00 01
+118+  31A6 0A FF 00 01              db 10,255,0,1,74,0,1,23,255,1,32,1,75,1,78,0
+118+  31AA 4A 00 01 17
+118+  31AE FF 01 20 01
+118+  31B2 4B 01 4E 00
+119+  31B6 00 01 4B 00              db 0,1,75,0,1,24,255,0,2,76,79,2,67,35,2,25
+119+  31BA 01 18 FF 00
+119+  31BE 02 4C 4F 02
+119+  31C2 43 23 02 19
+120+  31C6 0C 01 4C 01              db 12,1,76,1,76,0,0,3,58,94,35,1,76,1,37,2
+120+  31CA 4C 00 00 03
+120+  31CE 3A 5E 23 01
+120+  31D2 4C 01 25 02
+121+  31D6 05 19 00 04              db 5,25,0,4,76,69,65,68,0,3,25,11,18,0,1,76
+121+  31DA 4C 45 41 44
+121+  31DE 00 03 19 0B
+121+  31E2 12 00 01 4C
+122+  31E6 00 01 19 FF              db 0,1,25,255,0,3,77,79,86,0,3,26,15,35,0,1
+122+  31EA 00 03 4D 4F
+122+  31EE 56 00 03 1A
+122+  31F2 0F 23 00 01
+123+  31F6 4D 00 01 1A              db 77,0,1,26,255,1,69,2,78,71,1,43,2,27,23,0
+123+  31FA FF 01 45 02
+123+  31FE 4E 47 01 2B
+123+  3202 02 1B 17 00
+124+  3206 02 4E 47 01              db 2,78,71,1,82,2,28,21,0,2,78,71,1,35,2,28
+124+  320A 52 02 1C 15
+124+  320E 00 02 4E 47
+124+  3212 01 23 02 1C
+125+  3216 15 00 03 4E              db 21,0,3,78,71,76,1,37,4,28,21,5,25,0,2,78
+125+  321A 47 4C 01 25
+125+  321E 04 1C 15 05
+125+  3222 19 00 02 4E
+126+  3226 47 00 01 1C              db 71,0,1,28,0,2,78,75,0,2,28,24,1,32,3,78
+126+  322A 00 02 4E 4B
+126+  322E 00 02 1C 18
+126+  3232 01 20 03 4E
+127+  3236 4F 57 01 20              db 79,87,1,32,2,27,4,0,1,78,0,1,27,255,0,2
+127+  323A 02 1B 04 00
+127+  323E 01 4E 00 01
+127+  3242 1B FF 00 02
+128+  3246 4F 46 01 20              db 79,70,1,32,2,5,35,0,6,79,82,79,85,71,72,0
+128+  324A 02 05 23 00
+128+  324E 06 4F 52 4F
+128+  3252 55 47 48 00
+129+  3256 02 08 0C 02              db 2,8,12,2,58,35,2,79,82,1,32,1,8,2,58,35
+129+  325A 3A 23 02 4F
+129+  325E 52 01 20 01
+129+  3262 08 02 3A 23
+130+  3266 03 4F 52 53              db 3,79,82,83,1,32,2,8,39,0,2,79,82,0,2,3
+130+  326A 01 20 02 08
+130+  326E 27 00 02 4F
+130+  3272 52 00 02 03
+131+  3276 1E 01 20 03              db 30,1,32,3,79,78,69,0,3,36,2,27,0,2,79,87
+131+  327A 4F 4E 45 00
+131+  327E 03 24 02 1B
+131+  3282 00 02 4F 57
+132+  3286 00 01 0C 01              db 0,1,12,1,32,4,79,86,69,82,0,3,12,35,8,0
+132+  328A 20 04 4F 56
+132+  328E 45 52 00 03
+132+  3292 0C 23 08 00
+133+  3296 02 4F 56 00              db 2,79,86,0,2,2,35,0,1,79,2,94,37,1,12,0
+133+  329A 02 02 23 00
+133+  329E 01 4F 02 5E
+133+  32A2 25 01 0C 00
+134+  32A6 01 4F 03 5E              db 1,79,3,94,69,78,1,12,0,1,79,3,94,73,35,1
+134+  32AA 45 4E 01 0C
+134+  32AE 00 01 4F 03
+134+  32B2 5E 49 23 01
+135+  32B6 0C 00 02 4F              db 12,0,2,79,76,1,68,2,12,25,0,5,79,85,71,72
+135+  32BA 4C 01 44 02
+135+  32BE 0C 19 00 05
+135+  32C2 4F 55 47 48
+136+  32C6 54 00 02 03              db 84,0,2,3,33,0,4,79,85,71,72,0,2,2,20,1
+136+  32CA 21 00 04 4F
+136+  32CE 55 47 48 00
+136+  32D2 02 02 14 01
+137+  32D6 20 02 4F 55              db 32,2,79,85,0,1,4,1,72,2,79,85,2,83,35,1
+137+  32DA 00 01 04 01
+137+  32DE 48 02 4F 55
+137+  32E2 02 53 23 01
+138+  32E6 04 00 03 4F              db 4,0,3,79,85,83,0,2,5,31,0,3,79,85,82,0
+138+  32EA 55 53 00 02
+138+  32EE 05 1F 00 03
+138+  32F2 4F 55 52 00
+139+  32F6 02 03 1E 00              db 2,3,30,0,4,79,85,76,68,0,2,14,18,1,94,2
+139+  32FA 04 4F 55 4C
+139+  32FE 44 00 02 0E
+139+  3302 12 01 5E 02
+140+  3306 4F 55 02 5E              db 79,85,2,94,76,1,2,0,3,79,85,80,0,2,15,29
+140+  330A 4C 01 02 00
+140+  330E 03 4F 55 50
+140+  3312 00 02 0F 1D
+141+  3316 00 02 4F 55              db 0,2,79,85,0,1,4,0,2,79,89,0,1,13,0,4
+141+  331A 00 01 04 00
+141+  331E 02 4F 59 00
+141+  3322 01 0D 00 04
+142+  3326 4F 49 4E 47              db 79,73,78,71,0,3,12,10,28,0,2,79,73,0,1,13
+142+  332A 00 03 0C 0A
+142+  332E 1C 00 02 4F
+142+  3332 49 00 01 0D
+143+  3336 00 03 4F 4F              db 0,3,79,79,82,0,2,3,30,0,3,79,79,75,0,2
+143+  333A 52 00 02 03
+143+  333E 1E 00 03 4F
+143+  3342 4F 4B 00 02
+144+  3346 0E 18 00 03              db 14,24,0,3,79,79,68,0,2,14,18,0,2,79,79,0
+144+  334A 4F 4F 44 00
+144+  334E 02 0E 12 00
+144+  3352 02 4F 4F 00
+145+  3356 01 0F 00 01              db 1,15,0,1,79,1,69,1,12,0,1,79,1,32,1,12
+145+  335A 4F 01 45 01
+145+  335E 0C 00 01 4F
+145+  3362 01 20 01 0C
+146+  3366 00 02 4F 41              db 0,2,79,65,0,1,12,1,32,4,79,78,76,89,0,4
+146+  336A 00 01 0C 01
+146+  336E 20 04 4F 4E
+146+  3372 4C 59 00 04
+147+  3376 0C 1B 19 0B              db 12,27,25,11,1,32,4,79,78,67,69,0,4,36,2,27
+147+  337A 01 20 04 4F
+147+  337E 4E 43 45 00
+147+  3382 04 24 02 1B
+148+  3386 1F 00 06 4F              db 31,0,6,79,78,32,39,32,84,0,3,12,27,33,1,67
+148+  338A 4E 20 27 20
+148+  338E 54 00 03 0C
+148+  3392 1B 21 01 43
+149+  3396 01 4F 01 4E              db 1,79,1,78,1,0,0,1,79,2,78,71,1,3,3,58
+149+  339A 01 00 00 01
+149+  339E 4F 02 4E 47
+149+  33A2 01 03 03 3A
+150+  33A6 5E 20 01 4F              db 94,32,1,79,1,78,1,2,1,73,2,79,78,0,2,5
+150+  33AA 01 4E 01 02
+150+  33AE 01 49 02 4F
+150+  33B2 4E 00 02 05
+151+  33B6 1B 02 3A 23              db 27,2,58,35,2,79,78,1,32,2,5,27,2,94,35,2
+151+  33BA 02 4F 4E 01
+151+  33BE 20 02 05 1B
+151+  33C2 02 5E 23 02
+152+  33C6 4F 4E 00 02              db 79,78,0,2,5,27,0,1,79,3,83,84,32,1,12,0
+152+  33CA 05 1B 00 01
+152+  33CE 4F 03 53 54
+152+  33D2 20 01 0C 00
+153+  33D6 02 4F 46 01              db 2,79,70,1,94,2,3,20,0,5,79,84,72,69,82,0
+153+  33DA 5E 02 03 14
+153+  33DE 00 05 4F 54
+153+  33E2 48 45 52 00
+154+  33E6 03 02 13 08              db 3,2,19,8,0,3,79,83,83,1,32,2,3,31,3,58
+154+  33EA 00 03 4F 53
+154+  33EE 53 01 20 02
+154+  33F2 03 1F 03 3A
+155+  33F6 5E 23 02 4F              db 94,35,2,79,77,0,2,2,26,0,1,79,0,1,0,255
+155+  33FA 4D 00 02 02
+155+  33FE 1A 00 01 4F
+155+  3402 00 01 00 FF
+156+  3406 00 02 50 48              db 0,2,80,72,0,1,20,0,4,80,69,79,80,0,3,29
+156+  340A 00 01 14 00
+156+  340E 04 50 45 4F
+156+  3412 50 00 03 1D
+157+  3416 0B 1D 00 03              db 11,29,0,3,80,79,87,0,2,29,4,0,3,80,85,84
+157+  341A 50 4F 57 00
+157+  341E 02 1D 04 00
+157+  3422 03 50 55 54
+158+  3426 01 20 03 1D              db 1,32,3,29,14,33,0,1,80,0,1,29,255,0,4,81
+158+  342A 0E 21 00 01
+158+  342E 50 00 01 1D
+158+  3432 FF 00 04 51
+159+  3436 55 41 52 00              db 85,65,82,0,4,24,36,3,30,0,2,81,85,0,2,24
+159+  343A 04 18 24 03
+159+  343E 1E 00 02 51
+159+  3442 55 00 02 18
+160+  3446 24 00 01 51              db 36,0,1,81,0,1,24,255,1,32,2,82,69,2,94,35
+160+  344A 00 01 18 FF
+160+  344E 01 20 02 52
+160+  3452 45 02 5E 23
+161+  3456 02 1E 0B 00              db 2,30,11,0,1,82,0,1,30,255,0,2,83,72,0,1
+161+  345A 01 52 00 01
+161+  345E 1E FF 00 02
+161+  3462 53 48 00 01
+162+  3466 20 01 23 04              db 32,1,35,4,83,73,79,78,0,3,40,5,27,0,4,83
+162+  346A 53 49 4F 4E
+162+  346E 00 03 28 05
+162+  3472 1B 00 04 53
+163+  3476 4F 4D 45 00              db 79,77,69,0,3,31,2,26,1,35,3,83,85,82,1,35
+163+  347A 03 1F 02 1A
+163+  347E 01 23 03 53
+163+  3482 55 52 01 23
+164+  3486 02 28 08 00              db 2,40,8,0,3,83,85,82,1,35,2,32,8,1,35,2
+164+  348A 03 53 55 52
+164+  348E 01 23 02 20
+164+  3492 08 01 23 02
+165+  3496 53 55 01 23              db 83,85,1,35,2,40,15,1,35,3,83,83,85,1,35,2
+165+  349A 02 28 0F 01
+165+  349E 23 03 53 53
+165+  34A2 55 01 23 02
+166+  34A6 20 0F 01 23              db 32,15,1,35,3,83,69,68,1,32,2,39,18,1,35,1
+166+  34AA 03 53 45 44
+166+  34AE 01 20 02 27
+166+  34B2 12 01 23 01
+167+  34B6 53 01 23 01              db 83,1,35,1,39,0,4,83,65,73,68,0,3,31,7,18
+167+  34BA 27 00 04 53
+167+  34BE 41 49 44 00
+167+  34C2 03 1F 07 12
+168+  34C6 01 5E 04 53              db 1,94,4,83,73,79,78,0,3,32,5,27,0,1,83,1
+168+  34CA 49 4F 4E 00
+168+  34CE 03 20 05 1B
+168+  34D2 00 01 53 01
+169+  34D6 53 00 01 2E              db 83,0,1,46,1,83,1,32,1,39,4,69,46,58,35,1
+169+  34DA 01 53 01 20
+169+  34DE 01 27 04 45
+169+  34E2 2E 3A 23 01
+170+  34E6 53 01 20 01              db 83,1,32,1,39,5,35,35,58,94,35,1,83,1,32,1
+170+  34EA 27 05 23 23
+170+  34EE 3A 5E 23 01
+170+  34F2 53 01 20 01
+171+  34F6 27 04 23 3A              db 39,4,35,58,94,35,1,83,1,32,1,31,1,85,1,83
+171+  34FA 5E 23 01 53
+171+  34FE 01 20 01 1F
+171+  3502 01 55 01 53
+172+  3506 01 20 01 1F              db 1,32,1,31,3,35,58,32,1,83,1,32,1,39,1,32
+172+  350A 03 23 3A 20
+172+  350E 01 53 01 20
+172+  3512 01 27 01 20
+173+  3516 03 53 43 48              db 3,83,67,72,0,2,31,24,0,1,83,2,67,43,0,1
+173+  351A 00 02 1F 18
+173+  351E 00 01 53 02
+173+  3522 43 2B 00 01
+174+  3526 23 02 53 4D              db 35,2,83,77,0,2,39,26,1,35,2,83,78,2,32,39
+174+  352A 00 02 27 1A
+174+  352E 01 23 02 53
+174+  3532 4E 02 20 27
+175+  3536 03 27 05 1B              db 3,39,5,27,0,1,83,0,1,31,255,1,32,3,84,72
+175+  353A 00 01 53 00
+175+  353E 01 1F FF 01
+175+  3542 20 03 54 48
+176+  3546 45 01 20 02              db 69,1,32,2,19,5,0,2,84,79,1,32,2,33,15,0
+176+  354A 13 05 00 02
+176+  354E 54 4F 01 20
+176+  3552 02 21 0F 00
+177+  3556 04 54 48 41              db 4,84,72,65,84,1,32,3,19,1,33,1,32,4,84,72
+177+  355A 54 01 20 03
+177+  355E 13 01 21 01
+177+  3562 20 04 54 48
+178+  3566 49 53 01 20              db 73,83,1,32,3,19,10,31,1,32,4,84,72,69,89,0
+178+  356A 03 13 0A 1F
+178+  356E 01 20 04 54
+178+  3572 48 45 59 00
+179+  3576 02 13 09 01              db 2,19,9,1,32,5,84,72,69,82,69,0,3,19,7,30
+179+  357A 20 05 54 48
+179+  357E 45 52 45 00
+179+  3582 03 13 07 1E
+180+  3586 00 04 54 48              db 0,4,84,72,69,82,0,2,19,8,0,5,84,72,69,73
+180+  358A 45 52 00 02
+180+  358E 13 08 00 05
+180+  3592 54 48 45 49
+181+  3596 52 00 03 13              db 82,0,3,19,7,30,1,32,4,84,72,65,78,1,32,3
+181+  359A 07 1E 01 20
+181+  359E 04 54 48 41
+181+  35A2 4E 01 20 03
+182+  35A6 13 01 1B 01              db 19,1,27,1,32,4,84,72,69,77,1,32,3,19,7,26
+182+  35AA 20 04 54 48
+182+  35AE 45 4D 01 20
+182+  35B2 03 13 07 1A
+183+  35B6 00 05 54 48              db 0,5,84,72,69,83,69,1,32,3,19,11,39,1,32,4
+183+  35BA 45 53 45 01
+183+  35BE 20 03 13 0B
+183+  35C2 27 01 20 04
+184+  35C6 54 48 45 4E              db 84,72,69,78,0,3,19,7,27,0,7,84,72,82,79,85
+184+  35CA 00 03 13 07
+184+  35CE 1B 00 07 54
+184+  35D2 48 52 4F 55
+185+  35D6 47 48 00 03              db 71,72,0,3,34,30,15,0,5,84,72,79,83,69,0,3
+185+  35DA 22 1E 0F 00
+185+  35DE 05 54 48 4F
+185+  35E2 53 45 00 03
+186+  35E6 13 0C 27 00              db 19,12,39,0,6,84,72,79,85,71,72,1,32,2,19,12
+186+  35EA 06 54 48 4F
+186+  35EE 55 47 48 01
+186+  35F2 20 02 13 0C
+187+  35F6 01 20 04 54              db 1,32,4,84,72,85,83,0,3,19,2,31,0,2,84,72
+187+  35FA 48 55 53 00
+187+  35FE 03 13 02 1F
+187+  3602 00 02 54 48
+188+  3606 00 01 22 02              db 0,1,34,2,58,35,3,84,69,68,1,32,3,33,10,18
+188+  360A 3A 23 03 54
+188+  360E 45 44 01 20
+188+  3612 03 21 0A 12
+189+  3616 01 53 02 54              db 1,83,2,84,73,2,35,78,1,17,0,2,84,73,1,79
+189+  361A 49 02 23 4E
+189+  361E 01 11 00 02
+189+  3622 54 49 01 4F
+190+  3626 01 20 00 02              db 1,32,0,2,84,73,1,65,1,32,0,4,84,73,69,78
+190+  362A 54 49 01 41
+190+  362E 01 20 00 04
+190+  3632 54 49 45 4E
+191+  3636 00 03 20 05              db 0,3,32,5,27,0,3,84,85,82,1,35,2,17,8,0
+191+  363A 1B 00 03 54
+191+  363E 55 52 01 23
+191+  3642 02 11 08 00
+192+  3646 02 54 55 01              db 2,84,85,1,65,2,17,15,1,32,3,84,87,79,0,2
+192+  364A 41 02 11 0F
+192+  364E 01 20 03 54
+192+  3652 57 4F 00 02
+193+  3656 21 0F 00 01              db 33,15,0,1,84,0,1,33,255,1,32,2,85,78,1,73
+193+  365A 54 00 01 21
+193+  365E FF 01 20 02
+193+  3662 55 4E 01 49
+194+  3666 03 26 0F 1B              db 3,38,15,27,1,32,2,85,78,0,2,2,27,1,32,4
+194+  366A 01 20 02 55
+194+  366E 4E 00 02 02
+194+  3672 1B 01 20 04
+195+  3676 55 50 4F 4E              db 85,80,79,78,0,4,5,29,3,27,1,64,2,85,82,1
+195+  367A 00 04 05 1D
+195+  367E 03 1B 01 40
+195+  3682 02 55 52 01
+196+  3686 23 02 0E 1E              db 35,2,14,30,0,2,85,82,1,35,3,38,14,30,0,2
+196+  368A 00 02 55 52
+196+  368E 01 23 03 26
+196+  3692 0E 1E 00 02
+197+  3696 55 52 00 01              db 85,82,0,1,8,0,1,85,2,94,32,1,2,0,1,85
+197+  369A 08 00 01 55
+197+  369E 02 5E 20 01
+197+  36A2 02 00 01 55
+198+  36A6 02 5E 5E 01              db 2,94,94,1,2,0,2,85,89,0,1,6,2,71,32,1
+198+  36AA 02 00 02 55
+198+  36AE 59 00 01 06
+198+  36B2 02 47 20 01
+199+  36B6 55 01 23 00              db 85,1,35,0,1,71,1,85,1,37,0,1,71,1,85,1
+199+  36BA 01 47 01 55
+199+  36BE 01 25 00 01
+199+  36C2 47 01 55 01
+200+  36C6 23 01 24 02              db 35,1,36,2,78,35,1,85,0,2,38,15,1,64,1,85
+200+  36CA 4E 23 01 55
+200+  36CE 00 02 26 0F
+200+  36D2 01 40 01 55
+201+  36D6 00 01 0F 00              db 0,1,15,0,1,85,0,2,38,15,255,0,4,86,73,69
+201+  36DA 01 55 00 02
+201+  36DE 26 0F FF 00
+201+  36E2 04 56 49 45
+202+  36E6 57 00 03 23              db 87,0,3,35,38,15,0,1,86,0,1,35,255,1,32,4
+202+  36EA 26 0F 00 01
+202+  36EE 56 00 01 23
+202+  36F2 FF 01 20 04
+203+  36F6 57 45 52 45              db 87,69,82,69,0,2,36,8,0,2,87,65,1,83,2,36
+203+  36FA 00 02 24 08
+203+  36FE 00 02 57 41
+203+  3702 01 53 02 24
+204+  3706 00 00 02 57              db 0,0,2,87,65,1,84,2,36,0,0,5,87,72,69,82
+204+  370A 41 01 54 02
+204+  370E 24 00 00 05
+204+  3712 57 48 45 52
+205+  3716 45 00 03 25              db 69,0,3,37,7,30,0,4,87,72,65,84,0,3,37,0
+205+  371A 07 1E 00 04
+205+  371E 57 48 41 54
+205+  3722 00 03 25 00
+206+  3726 21 00 04 57              db 33,0,4,87,72,79,76,0,3,22,12,25,0,3,87,72
+206+  372A 48 4F 4C 00
+206+  372E 03 16 0C 19
+206+  3732 00 03 57 48
+207+  3736 4F 00 02 16              db 79,0,2,22,15,0,2,87,72,0,1,37,0,3,87,65
+207+  373A 0F 00 02 57
+207+  373E 48 00 01 25
+207+  3742 00 03 57 41
+208+  3746 52 00 03 24              db 82,0,3,36,3,30,0,3,87,79,82,1,94,2,36,8
+208+  374A 03 1E 00 03
+208+  374E 57 4F 52 01
+208+  3752 5E 02 24 08
+209+  3756 00 02 57 52              db 0,2,87,82,0,1,30,0,1,87,0,1,36,255,0,1
+209+  375A 00 01 1E 00
+209+  375E 01 57 00 01
+209+  3762 24 FF 00 01
+210+  3766 58 00 02 18              db 88,0,2,24,31,255,0,5,89,79,85,78,71,0,3,38
+210+  376A 1F FF 00 05
+210+  376E 59 4F 55 4E
+210+  3772 47 00 03 26
+211+  3776 02 1C 01 20              db 2,28,1,32,3,89,79,85,0,2,38,15,1,32,3,89
+211+  377A 03 59 4F 55
+211+  377E 00 02 26 0F
+211+  3782 01 20 03 59
+212+  3786 45 53 00 03              db 69,83,0,3,38,7,31,1,32,1,89,0,1,38,3,58
+212+  378A 26 07 1F 01
+212+  378E 20 01 59 00
+212+  3792 01 26 03 3A
+213+  3796 5E 23 01 59              db 94,35,1,89,1,32,1,11,3,58,94,35,1,89,1,73
+213+  379A 01 20 01 0B
+213+  379E 03 3A 5E 23
+213+  37A2 01 59 01 49
+214+  37A6 01 0B 02 3A              db 1,11,2,58,32,1,89,1,32,1,6,2,58,32,1,89
+214+  37AA 20 01 59 01
+214+  37AE 20 01 06 02
+214+  37B2 3A 20 01 59
+215+  37B6 01 23 01 06              db 1,35,1,6,2,58,32,1,89,4,94,43,58,35,1,10
+215+  37BA 02 3A 20 01
+215+  37BE 59 04 5E 2B
+215+  37C2 3A 23 01 0A
+216+  37C6 02 3A 20 01              db 2,58,32,1,89,2,94,35,1,6,0,1,89,0,1,10
+216+  37CA 59 02 5E 23
+216+  37CE 01 06 00 01
+216+  37D2 59 00 01 0A
+217+  37D6 FF 00 01 5A              db 255,0,1,90,0,1,39,255,0,1,32,1,39,0,0,3
+217+  37DA 00 01 27 FF
+217+  37DE 00 01 20 01
+217+  37E2 27 00 00 03
+218+  37E6 20 2D 20 00              db 32,45,32,0,0,0,1,32,0,1,41,0,1,45,0,1
+218+  37EA 00 00 01 20
+218+  37EE 00 01 29 00
+218+  37F2 01 2D 00 01
+219+  37F6 29 02 20 2E              db 41,2,32,46,3,39,32,83,0,1,39,5,32,69,46,58
+219+  37FA 03 27 20 53
+219+  37FE 00 01 27 05
+219+  3802 20 45 2E 3A
+220+  3806 23 03 27 20              db 35,3,39,32,83,0,1,39,2,32,35,3,39,32,83,0
+220+  380A 53 00 01 27
+220+  380E 02 20 23 03
+220+  3812 27 20 53 00
+221+  3816 01 27 00 02              db 1,39,0,2,39,32,0,0,0,1,44,0,1,42,0,1
+221+  381A 27 20 00 00
+221+  381E 00 01 2C 00
+221+  3822 01 2A 00 01
+222+  3826 2E 00 01 2B              db 46,0,1,43,0,1,63,0,1,44,0,1,48,0,4,39
+222+  382A 00 01 3F 00
+222+  382E 01 2C 00 01
+222+  3832 30 00 04 27
+223+  3836 0A 1E 0C 00              db 10,30,12,0,1,49,0,3,36,2,27,0,1,50,0,2
+223+  383A 01 31 00 03
+223+  383E 24 02 1B 00
+223+  3842 01 32 00 02
+224+  3846 21 0F 00 01              db 33,15,0,1,51,0,3,34,30,11,0,1,52,0,3,20
+224+  384A 33 00 03 22
+224+  384E 1E 0B 00 01
+224+  3852 34 00 03 14
+225+  3856 0C 1E 00 01              db 12,30,0,1,53,0,3,20,6,35,0,1,54,0,4,31
+225+  385A 35 00 03 14
+225+  385E 06 23 00 01
+225+  3862 36 00 04 1F
+226+  3866 0A 18 1F 00              db 10,24,31,0,1,55,0,5,31,7,35,5,27,0,1,56
+226+  386A 01 37 00 05
+226+  386E 1F 07 23 05
+226+  3872 1B 00 01 38
+227+  3876 00 02 09 21              db 0,2,9,33,0,1,57,0,3,27,6,27,255
+227+  387A 00 01 39 00
+227+  387E 03 1B 06 1B
+227+  3882 FF
+228+  3883
+# file closed: rules.inc
+483   3883
+484   3883              ; ---- the variables ----
+485   3883 00 00        sz_args:    dw      0
+486   3885 00 00        sz_bsp:     dw      0
+487   3887 00 00        sz_err:     dw      0
+488   3889 00           sz_hdl:     db      0
+489   388A 00           sz_np:      db      0
+490   388B 00 00 00     sz_pages:   ds      3
+491   388E 00           sz_pgi:     db      0
+492   388F 00 00        sz_dst:     dw      0
+493   3891 00 00        sz_left:    dw      0
+494   3893 00 00        sz_n:       dw      0
+495   3895 00 00        sz_quiet:   dw      0
+496   3897 00           sz_r07:     db      0
+497   3898 00           sz_r08:     db      0
+498   3899 00           sz_r55:     db      0
+499   389A 00           sz_r56:     db      0
+500   389B 00           sz_r57:     db      0
+501   389C 00           sz_mode:    db      0               ; 0 text, 1 phonemes
+502   389D 00           sz_tlen:    db      0
+503   389E A0 38        sz_desc:    dw      sz_desc + 2     ; IX: the descriptor (the length, the text's address)
+504   38A0 00                       db      0
+505   38A1 C3 38                    dw      sz_text
+506   38A3 00 00 00...  sz_vars:    ds      V_SIZE
+507   38C3 00 00 00...  sz_text:    ds      251
+508   39BE 00 00 00...  sz_buf:     ds      1024
+509   3DBE 00 00 00...              ds      96
+510   3E1E              sz_stack:
+511   3E1E              sz_end8k:
+512   3E1E                          assert  sz_end8k <= #4000
+513   3E1E 00 00 00...              ds      #4000 - $
+514   4000                          incbin  "../build/gen/v3data.bin"
+515   8000              sz_file_end:
+516   8000                          savebin "../build/SAY", #2000, sz_file_end - #2000
+517   8000
+# file closed: sayzxn.asm

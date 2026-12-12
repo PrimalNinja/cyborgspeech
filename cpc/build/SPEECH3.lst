@@ -1,0 +1,2213 @@
+# file opened: speech3.asm
+  1   0000              ; CPC SPEECH 3 - text to speech for the Amstrad CPC 6128, the voice made as it speaks (no
+  2   0000              ; recordings): a background ROM with the RSX commands
+  3   0000              ;   |CY,"text"         say English text (any words: the NRL letter-to-sound rules)
+  4   0000              ;   |CYP,"HH EH L OW"  say phonemes (ARPAbet names, spaces between; , . ? are pauses)
+  5   0000              ;   |PITCH,n           the voice's pitch in Hz, 62-250 (0: the usual, 108)
+  6   0000              ; At start-up it says how much extra memory there is behind port &7F (tested without changing
+  7   0000              ; it: up to 512K), " xKB Speech Memory".
+  8   0000              ; Its data ROM (build/SAYDATA.ROM, 16K: the voice's tables) goes in the slot after this one.
+  9   0000              ; (c) 2026 Cyborg Unicorn Pty Ltd - MIT License
+ 10   0000              ;
+ 11   0000              ; It takes no memory for good: nothing at start-up, and nothing kept between commands but the
+ 12   0000              ; pitch (4 bytes at the end of bank &C7). For each |CY / |CYP, with interrupts off:
+ 13   0000              ;   - main memory &8000-&8DFF is kept in bank &C4 (&4000-&4DFF); from then on it runs on its own
+ 14   0000              ;     stack in there (the caller's may be anywhere, &4000-&7FFF and &8000-&8DFF too)
+ 15   0000              ;   - the text is copied to &8600 (from where it was, or from the kept copy if it was in there)
+ 16   0000              ;   - the rules make the codes; the part that runs in RAM (src/v3cpc.asm) is copied to &8700
+ 17   0000              ;   - it makes the voice into the rest of the other 64K (&C4 from &4E00, &C5, &C6, &C7) and plays
+ 18   0000              ;     it, part by part
+ 19   0000              ;   - main memory &8000-&8DFF is put back, RAM left at &C0, then interrupts on again
+ 20   0000              ; The firmware's interrupt routine keeps the gate array's setting in BC' and a flag in F's carry
+ 21   0000              ; (the other register set): BC' is kept on the caller's stack on the way in and put back, and
+ 22   0000              ; that carry cleared, before interrupts go on again.
+ 23   0000              ; The other 64K's contents are not kept (the 6128's second 64K: &C4-&C7).
+ 24   0000
+ 25   0000                          device  NOSLOT64K
+ 26   0000                          org     #C000
+ 27   C000
+ 28   C000              TXT_OUTPUT  equ     #BB5A
+ 29   C000              KL_CURR_SEL equ     #B912
+ 30   C000              WORK        equ     #8000           ; main memory used while speaking (page P)
+ 31   C000              WSIZE       equ     #E00
+ 32   C000              VARS        equ     WORK + #D80
+ 33   C000              STACK       equ     WORK + WSIZE    ; our own stack: down from &8E00 to the variables
+ 34   C000              BLOCK       equ     WORK + #700     ; the RAM part
+ 35   C000              TEXTIN      equ     WORK + #600     ; the text as given (the echo's page, until it is needed)
+ 36   C000              KEEP        equ     #4000           ; where WORK is kept, in bank &C4
+ 37   C000              PITCHAT     equ     #7FFC           ; the pitch, in bank &C7: &5A, &C8, the beat, the span
+ 38   C000
+ 39   C000                          include "v3vars.inc"   ; the variables, V_*
+# file opened: v3vars.inc
+  1+  C000              ; v3vars.inc - CPC SPEECH v3's variables, IY+ (core.asm's, as in speech.asm, then v3's)
+  2+  C000              ; (c) 2026 Cyborg Unicorn Pty Ltd - MIT License
+  3+  C000                          ifndef  V3VARS_INC
+  4+  C000                          define  V3VARS_INC
+  5+  C000              V_P         equ     0               ; page P (its high byte)
+  6+  C000              V_OWN       equ     1               ; (the CPC ROM's slot)
+  7+  C000              V_MODE      equ     2
+  8+  C000              V_PH        equ     3
+  9+  C000              V_DIR       equ     5               ; rule matching: 1 forwards, 255 backwards
+ 10+  C000              V_RULE      equ     6               ; (2) the rule being tried
+ 11+  C000              V_LP        equ     8               ; (2) its LEFT
+ 12+  C000              V_LN        equ     10
+ 13+  C000              V_MP        equ     11              ; (2) its MATCH
+ 14+  C000              V_MN        equ     13
+ 15+  C000              V_RP        equ     14              ; (2) its RIGHT
+ 16+  C000              V_RN        equ     16
+ 17+  C000              V_PP        equ     17              ; (2) its phonemes
+ 18+  C000              V_PN        equ     19
+ 19+  C000              V_NEXT      equ     20              ; (2) the rule after it
+ 20+  C000              V_POS       equ     22              ; (2) the place in the text
+ 21+  C000              V_OUT       equ     24              ; (2) where the next code goes
+ 22+  C000              V_DROM      equ     26              ; (the CPC: the data ROM's slot)
+ 23+  C000              V_DESC      equ     27              ; (3: the CPC) the text's descriptor: its length, its address
+ 24+  C000              V_PARM      equ     30              ; (2: the CPC) IX's word: V_DESC's address
+ 25+  C000              V_SIZE      equ     32
+ 26+  C000
+ 27+  C000              ; DIAGB colour: (the diagnostic build, -DDIAG) the border to a hardware colour; BC, AF kept
+ 28+  C000              DG_RED      equ     #4C
+ 29+  C000              DG_YELLOW   equ     #4A
+ 30+  C000              DG_GREEN    equ     #52
+ 31+  C000              DG_BLUE     equ     #55
+ 32+  C000              DG_CYAN     equ     #53
+ 33+  C000              DG_MAGENTA  equ     #4D
+ 34+  C000              DG_WHITE    equ     #4B
+ 35+  C000                          macro   DIAGB colour
+ 36+  C000 ~                        ifdef   DIAG
+ 37+  C000 ~                        push    bc
+ 38+  C000 ~                        ld      bc, #7F10
+ 39+  C000 ~                        out     (c), c
+ 40+  C000 ~                        ld      c, colour
+ 41+  C000 ~                        out     (c), c
+ 42+  C000 ~                        pop     bc
+ 43+  C000 ~                        endif
+ 44+  C000                          endm
+ 45+  C000                          endif
+ 46+  C000
+# file closed: v3vars.inc
+ 40   C000
+ 41   C000              ; ---- the ROM's header ----
+ 42   C000 01                       db      1               ; a background ROM
+ 43   C001 03 00 00                 db      3, 0, 0         ; mark 3, version 0.0
+ 44   C004 12 C0                    dw      names
+ 45   C006 C3 29 C0                 jp      init
+ 46   C009 C3 1B C1                 jp      cmd_say
+ 47   C00C C3 23 C1                 jp      cmd_sayp
+ 48   C00F C3 9A C2                 jp      cmd_pitch
+ 49   C012 43 50 43 20  names:      db      "CPC SPEECH ", "3" + #80
+ 49   C016 53 50 45 45
+ 49   C01A 43 48 20 B3
+ 50   C01E 43 D9                    db      "C", "Y" + #80
+ 51   C020 43 59 D0                 db      "CY", "P" + #80
+ 52   C023 50 49 54 43              db      "PITC", "H" + #80
+ 52   C027 C8
+ 53   C028 00                       db      0
+ 54   C029
+ 55   C029              ; ---- init: the sign-on and the extra memory there is; no memory taken (DE, HL back as they came)
+ 56   C029              init:
+ 57   C029 E5                       push    hl
+ 58   C02A D5                       push    de
+ 59   C02B 21 51 C0                 ld      hl, signon
+ 60   C02E CD 12 C1                 call    print
+ 61   C031 D1                       pop     de
+ 62   C032 E1                       pop     hl
+ 63   C033 E5                       push    hl
+ 64   C034 D5                       push    de
+ 65   C035 CD 8C C0                 call    memtest         ; A: the 16K banks there are behind &7F (0-32)
+ 66   C038 6F                       ld      l, a            ; x 16: the KB
+ 67   C039 26 00                    ld      h, 0
+ 68   C03B 29                       add     hl, hl
+ 69   C03C 29                       add     hl, hl
+ 70   C03D 29                       add     hl, hl
+ 71   C03E 29                       add     hl, hl
+ 72   C03F 3E 20                    ld      a, " "
+ 73   C041 CD 5A BB                 call    TXT_OUTPUT
+ 74   C044 CD FE C2                 call    print_num
+ 75   C047 21 79 C0                 ld      hl, msg_kb
+ 76   C04A CD 12 C1                 call    print
+ 77   C04D D1                       pop     de
+ 78   C04E E1                       pop     hl
+ 79   C04F 37                       scf
+ 80   C050 C9                       ret
+ 81   C051 20 43 79 62  signon:     db      " Cyborg Speech 3.0 (c) Cyborg Unicorn", 13, 10, 0
+ 81   C055 6F 72 67 20
+ 81   C059 53 70 65 65
+ 81   C05D 63 68 20 33
+ 81   C061 2E 30 20 28
+ 81   C065 63 29 20 43
+ 81   C069 79 62 6F 72
+ 81   C06D 67 20 55 6E
+ 81   C071 69 63 6F 72
+ 81   C075 6E 0D 0A 00
+ 82   C079 4B 42 20 53  msg_kb:     db      "KB Speech Memory", 13, 10, 0
+ 82   C07D 70 65 65 63
+ 82   C081 68 20 4D 65
+ 82   C085 6D 6F 72 79
+ 82   C089 0D 0A 00
+ 83   C08C
+ 84   C08C              ; memtest: HL the highest free byte (33 bytes under it hold the bytes tested, for now) -> A the
+ 85   C08C              ; 16K banks of extra memory behind port &7F: each of the 32 settings &C4-&C7, &CC-&CF ... &FC-&FF
+ 86   C08C              ; (512K) and main memory: its byte at &4000 kept, each given its own mark, each counted that still
+ 87   C08C              ; has its own (a setting that only shows another bank, or main memory, has lost its mark to the
+ 88   C08C              ; last one written), then every byte put back, the last kept first (so a byte seen twice gets its
+ 89   C08C              ; first, true value). Interrupts off meanwhile; RAM left at &C0.
+ 90   C08C              memtest:
+ 91   C08C 11 D8 FF                 ld      de, -40
+ 92   C08F 19                       add     hl, de
+ 93   C090 E5                       push    hl
+ 94   C091 F3                       di
+ 95   C092 1E 00                    ld      e, 0            ; keep: each bank's byte, then main memory's
+ 96   C094              mt_keep:
+ 97   C094 CD 02 C1                 call    mt_sel
+ 98   C097 3A 00 40                 ld      a, (#4000)
+ 99   C09A 77                       ld      (hl), a
+100   C09B 23                       inc     hl
+101   C09C 1C                       inc     e
+102   C09D CB 6B                    bit     5, e
+103   C09F 28 F3                    jr      z, mt_keep
+104   C0A1 01 C0 7F                 ld      bc, #7FC0
+105   C0A4 ED 49                    out     (c), c
+106   C0A6 3A 00 40                 ld      a, (#4000)
+107   C0A9 77                       ld      (hl), a
+108   C0AA 1E 00                    ld      e, 0            ; mark: each bank with its number + &40, main memory &3F
+109   C0AC              mt_mark:
+110   C0AC CD 02 C1                 call    mt_sel
+111   C0AF 7B                       ld      a, e
+112   C0B0 C6 40                    add     a, #40
+113   C0B2 32 00 40                 ld      (#4000), a
+114   C0B5 1C                       inc     e
+115   C0B6 CB 6B                    bit     5, e
+116   C0B8 28 F2                    jr      z, mt_mark
+117   C0BA 01 C0 7F                 ld      bc, #7FC0
+118   C0BD ED 49                    out     (c), c
+119   C0BF 3E 3F                    ld      a, #3F
+120   C0C1 32 00 40                 ld      (#4000), a
+121   C0C4 0E 00                    ld      c, 0            ; count: those with their own mark
+122   C0C6 1E 00                    ld      e, 0
+123   C0C8              mt_count:
+124   C0C8 CD 02 C1                 call    mt_sel
+125   C0CB 7B                       ld      a, e
+126   C0CC C6 40                    add     a, #40
+127   C0CE 57                       ld      d, a
+128   C0CF 3A 00 40                 ld      a, (#4000)
+129   C0D2 BA                       cp      d
+130   C0D3 20 01                    jr      nz, mt_c1
+131   C0D5 0C                       inc     c
+132   C0D6              mt_c1:
+133   C0D6 1C                       inc     e
+134   C0D7 CB 6B                    bit     5, e
+135   C0D9 28 ED                    jr      z, mt_count
+136   C0DB E1                       pop     hl              ; put back: main memory first, then banks 31 to 0
+137   C0DC C5                       push    bc
+138   C0DD 01 C0 7F                 ld      bc, #7FC0
+139   C0E0 ED 49                    out     (c), c
+140   C0E2 11 20 00                 ld      de, 32
+141   C0E5 19                       add     hl, de
+142   C0E6 7E                       ld      a, (hl)
+143   C0E7 32 00 40                 ld      (#4000), a
+144   C0EA 1E 1F                    ld      e, 31
+145   C0EC              mt_back:
+146   C0EC 2B                       dec     hl
+147   C0ED CD 02 C1                 call    mt_sel
+148   C0F0 7E                       ld      a, (hl)
+149   C0F1 32 00 40                 ld      (#4000), a
+150   C0F4 1D                       dec     e
+151   C0F5 CB 7B                    bit     7, e
+152   C0F7 28 F3                    jr      z, mt_back
+153   C0F9 01 C0 7F                 ld      bc, #7FC0
+154   C0FC ED 49                    out     (c), c
+155   C0FE FB                       ei
+156   C0FF C1                       pop     bc
+157   C100 79                       ld      a, c
+158   C101 C9                       ret
+159   C102              ; mt_sel: the setting for bank E (0-31): &C4 + (E and 3) + (E and &1C) x 2
+160   C102              mt_sel:
+161   C102 7B                       ld      a, e
+162   C103 E6 1C                    and     #1C
+163   C105 87                       add     a, a
+164   C106 57                       ld      d, a
+165   C107 7B                       ld      a, e
+166   C108 E6 03                    and     3
+167   C10A 82                       add     a, d
+168   C10B C6 C4                    add     a, #C4
+169   C10D 06 7F                    ld      b, #7F
+170   C10F ED 79                    out     (c), a
+171   C111 C9                       ret
+172   C112
+173   C112              print:
+174   C112 7E                       ld      a, (hl)
+175   C113 B7                       or      a
+176   C114 C8                       ret     z
+177   C115 CD 5A BB                 call    TXT_OUTPUT
+178   C118 23                       inc     hl
+179   C119 18 F7                    jr      print
+180   C11B
+181   C11B              ; ---- |CY,"text" / |CYP,"phonemes" ----
+182   C11B              cmd_say:
+183   C11B FE 01                    cp      1
+184   C11D C2 29 C2                 jp      nz, say_bad
+185   C120 AF                       xor     a
+186   C121 18 07                    jr      say_go
+187   C123              cmd_sayp:
+188   C123 FE 01                    cp      1
+189   C125 C2 2F C2                 jp      nz, sayp_bad
+190   C128 3E 01                    ld      a, 1
+191   C12A              say_go:
+192   C12A FD E5                    push    iy
+193   C12C 08                       ex      af, af'         ; A': the mode
+194   C12D CD 12 B9                 call    KL_CURR_SEL     ; A: this ROM's slot
+195   C130 F3                       di
+196   C131 D9                       exx                     ; <--- NEW: the firmware's BC' kept on the caller's stack. Its interrupt
+197   C132 C5                       push    bc              ; <--- NEW  routine sends C' to the gate array to page the lower ROM in, and
+198   C133 D9                       exx                     ; <--- NEW  everything from here on uses the other set (BC' ends up as &7FC0)
+199   C134                          DIAGB   DG_RED          ; (diagnostic: started)
+199   C134             >            ifdef   DIAG
+199   C134 ~           >            push    bc
+199   C134 ~           >            ld      bc, #7F10
+199   C134 ~           >            out     (c), c
+199   C134 ~           >            ld      c, colour
+199   C134 ~           >            out     (c), c
+199   C134 ~           >            pop     bc
+199   C134             >            endif
+200   C134 DD 6E 00                 ld      l, (ix + 0)     ; the descriptor (before anything moves): B the length,
+201   C137 DD 66 01                 ld      h, (ix + 1)     ; DE the text, C the slot
+202   C13A 46                       ld      b, (hl)
+203   C13B 23                       inc     hl
+204   C13C 5E                       ld      e, (hl)
+205   C13D 23                       inc     hl
+206   C13E 56                       ld      d, (hl)
+207   C13F 4F                       ld      c, a
+208   C140 D9                       exx                     ; (kept in the other set)
+209   C141 DD 21 00 00              ld      ix, 0           ; IX: the caller's stack (it may be anywhere: none of it is
+210   C145 DD 39                    add     ix, sp          ; used from here until it is back)
+211   C147 01 C4 7F                 ld      bc, #7FC4       ; main memory's WORK kept in bank &C4
+212   C14A ED 49                    out     (c), c
+213   C14C 21 00 80                 ld      hl, WORK
+214   C14F 11 00 40                 ld      de, KEEP
+215   C152 01 00 0E                 ld      bc, WSIZE
+216   C155 ED B0                    ldir
+217   C157 01 C0 7F                 ld      bc, #7FC0
+218   C15A ED 49                    out     (c), c
+219   C15C 31 00 8E                 ld      sp, STACK       ; our own stack, in WORK
+220   C15F DD E5                    push    ix              ; (the caller's, kept on it)
+221   C161                          DIAGB   DG_YELLOW       ; (diagnostic: memory kept, on our stack)
+221   C161             >            ifdef   DIAG
+221   C161 ~           >            push    bc
+221   C161 ~           >            ld      bc, #7F10
+221   C161 ~           >            out     (c), c
+221   C161 ~           >            ld      c, colour
+221   C161 ~           >            out     (c), c
+221   C161 ~           >            pop     bc
+221   C161             >            endif
+222   C161 D9                       exx
+223   C162 62                       ld      h, d            ; HL: the text
+224   C163 6B                       ld      l, e
+225   C164 59                       ld      e, c            ; E: the slot
+226   C165 FD 21 80 8D              ld      iy, VARS
+227   C169 FD 36 00 80              ld      (iy + V_P), WORK / 256
+228   C16D FD 73 01                 ld      (iy + V_OWN), e
+229   C170 1C                       inc     e
+230   C171 FD 73 1A                 ld      (iy + V_DROM), e
+231   C174 FD 70 1B                 ld      (iy + V_DESC), b
+232   C177 FD 36 1C 00              ld      (iy + V_DESC + 1), low TEXTIN
+233   C17B FD 36 1D 86              ld      (iy + V_DESC + 2), high TEXTIN
+234   C17F FD 36 1E 9B              ld      (iy + V_PARM), low (VARS + V_DESC)
+235   C183 FD 36 1F 8D              ld      (iy + V_PARM + 1), high (VARS + V_DESC)
+236   C187 11 00 86                 ld      de, TEXTIN      ; the text to TEXTIN, each byte from where it is now
+237   C18A 78                       ld      a, b
+238   C18B B7                       or      a
+239   C18C 28 25                    jr      z, sg_texted
+240   C18E              sg_char:
+241   C18E 7C                       ld      a, h
+242   C18F FE 80                    cp      high WORK
+243   C191 38 1A                    jr      c, sg_main
+244   C193 FE 8E                    cp      high (WORK + WSIZE)
+245   C195 30 16                    jr      nc, sg_main
+246   C197 C5                       push    bc              ; in WORK: from its kept copy (&80-&8D -> &40-&4D)
+247   C198 01 C4 7F                 ld      bc, #7FC4
+248   C19B ED 49                    out     (c), c
+249   C19D CB BC                    res     7, h
+250   C19F CB F4                    set     6, h
+251   C1A1 7E                       ld      a, (hl)
+252   C1A2 CB B4                    res     6, h
+253   C1A4 CB FC                    set     7, h
+254   C1A6 0E C0                    ld      c, #C0
+255   C1A8 ED 49                    out     (c), c
+256   C1AA C1                       pop     bc
+257   C1AB 18 01                    jr      sg_got
+258   C1AD              sg_main:
+259   C1AD 7E                       ld      a, (hl)
+260   C1AE              sg_got:
+261   C1AE 12                       ld      (de), a
+262   C1AF 23                       inc     hl
+263   C1B0 13                       inc     de
+264   C1B1 10 DB                    djnz    sg_char
+265   C1B3              sg_texted:
+266   C1B3 DD 21 9E 8D              ld      ix, VARS + V_PARM
+267   C1B7 08                       ex      af, af'         ; the text to codes (the mode)
+268   C1B8 B7                       or      a
+269   C1B9 20 05                    jr      nz, sg_ph
+270   C1BB CD 55 C3                 call    v3_text
+271   C1BE 18 03                    jr      sg_coded
+272   C1C0              sg_ph:
+273   C1C0 CD 5B C3                 call    v3_phon
+274   C1C3              sg_coded:
+275   C1C3 21 48 D4                 ld      hl, ram_part    ; the RAM part to &8700
+276   C1C6 11 00 87                 ld      de, BLOCK
+277   C1C9 01 67 05                 ld      bc, ram_end - ram_part
+278   C1CC ED B0                    ldir
+279   C1CE 01 C7 7F                 ld      bc, #7FC7       ; the pitch, if one was set
+280   C1D1 ED 49                    out     (c), c
+281   C1D3 21 FC 7F                 ld      hl, PITCHAT
+282   C1D6 7E                       ld      a, (hl)
+283   C1D7 FE 5A                    cp      #5A
+284   C1D9 20 10                    jr      nz, sg_pd
+285   C1DB 23                       inc     hl
+286   C1DC 7E                       ld      a, (hl)
+287   C1DD FE C8                    cp      #C8
+288   C1DF 20 0A                    jr      nz, sg_pd
+289   C1E1 23                       inc     hl
+290   C1E2 7E                       ld      a, (hl)
+291   C1E3 32 03 87                 ld      (BLOCK + 3), a
+292   C1E6 23                       inc     hl
+293   C1E7 7E                       ld      a, (hl)
+294   C1E8 32 04 87                 ld      (BLOCK + 4), a
+295   C1EB              sg_pd:
+296   C1EB 0E C0                    ld      c, #C0
+297   C1ED ED 49                    out     (c), c
+298   C1EF                          DIAGB   DG_GREEN        ; (diagnostic: the codes made)
+298   C1EF             >            ifdef   DIAG
+298   C1EF ~           >            push    bc
+298   C1EF ~           >            ld      bc, #7F10
+298   C1EF ~           >            out     (c), c
+298   C1EF ~           >            ld      c, colour
+298   C1EF ~           >            out     (c), c
+298   C1EF ~           >            pop     bc
+298   C1EF             >            endif
+299   C1EF CD 00 87                 call    BLOCK           ; speak. A: 0 said, 1 no data ROM
+300   C1F2 08                       ex      af, af'         ; (A': the result)
+301   C1F3 FD E1                    pop     iy              ; the caller's stack
+302   C1F5 01 C4 7F                 ld      bc, #7FC4       ; main memory's WORK back (our stack with it)
+303   C1F8 ED 49                    out     (c), c
+304   C1FA 21 00 40                 ld      hl, KEEP
+305   C1FD 11 00 80                 ld      de, WORK
+306   C200 01 00 0E                 ld      bc, WSIZE
+307   C203 ED B0                    ldir
+308   C205 01 C0 7F                 ld      bc, #7FC0
+309   C208 ED 49                    out     (c), c
+310   C20A FD F9                    ld      sp, iy
+311   C20C                          DIAGB   DG_MAGENTA      ; (diagnostic: memory back, the caller's stack)
+311   C20C             >            ifdef   DIAG
+311   C20C ~           >            push    bc
+311   C20C ~           >            ld      bc, #7F10
+311   C20C ~           >            out     (c), c
+311   C20C ~           >            ld      c, colour
+311   C20C ~           >            out     (c), c
+311   C20C ~           >            pop     bc
+311   C20C             >            endif
+312   C20C D9                       exx                     ; <--- NEW: the firmware's BC' back, before interrupts go on again
+313   C20D C1                       pop     bc              ; <--- NEW
+314   C20E D9                       exx                     ; <--- NEW
+315   C20F B7                       or      a               ; <--- NEW: and the carry in F' clear, as the firmware's interrupt routine needs it
+316   C210 08                       ex      af, af'
+317   C211 FB                       ei
+318   C212 FD E1                    pop     iy
+319   C214                          DIAGB   DG_WHITE        ; (diagnostic: returning)
+319   C214             >            ifdef   DIAG
+319   C214 ~           >            push    bc
+319   C214 ~           >            ld      bc, #7F10
+319   C214 ~           >            out     (c), c
+319   C214 ~           >            ld      c, colour
+319   C214 ~           >            out     (c), c
+319   C214 ~           >            pop     bc
+319   C214             >            endif
+320   C214 B7                       or      a
+321   C215 C8                       ret     z
+322   C216 21 5E C2                 ld      hl, msg_data1   ; no data ROM
+323   C219 CD 12 C1                 call    print
+324   C21C CD 12 B9                 call    KL_CURR_SEL
+325   C21F 3C                       inc     a
+326   C220 CD 38 C3                 call    print_dec
+327   C223 21 79 C2                 ld      hl, msg_data2
+328   C226 C3 12 C1                 jp      print
+329   C229              say_bad:
+330   C229 21 35 C2                 ld      hl, msg_say
+331   C22C C3 12 C1                 jp      print
+332   C22F              sayp_bad:
+333   C22F 21 46 C2                 ld      hl, msg_sayp
+334   C232 C3 12 C1                 jp      print
+335   C235 55 73 65 20  msg_say:    db      "Use |CY,", 34, "text", 34, 13, 10, 0
+335   C239 7C 43 59 2C
+335   C23D 22 74 65 78
+335   C241 74 22 0D 0A
+335   C245 00
+336   C246 55 73 65 20  msg_sayp:   db      "Use |CYP,", 34, "HH EH L OW", 34, 13, 10, 0
+336   C24A 7C 43 59 50
+336   C24E 2C 22 48 48
+336   C252 20 45 48 20
+336   C256 4C 20 4F 57
+336   C25A 22 0D 0A 00
+337   C25E 53 41 59 44  msg_data1:  db      "SAYDATA.ROM is not in ROM ", 0
+337   C262 41 54 41 2E
+337   C266 52 4F 4D 20
+337   C26A 69 73 20 6E
+337   C26E 6F 74 20 69
+337   C272 6E 20 52 4F
+337   C276 4D 20 00
+338   C279 20 28 74 68  msg_data2:  db      " (the slot after CPC SPEECH 3)", 13, 10, 0
+338   C27D 65 20 73 6C
+338   C281 6F 74 20 61
+338   C285 66 74 65 72
+338   C289 20 43 50 43
+338   C28D 20 53 50 45
+338   C291 45 43 48 20
+338   C295 33 29 0D 0A
+338   C299 00
+339   C29A
+340   C29A              ; ---- |PITCH,n: kept in bank &C7's last 4 bytes ----
+341   C29A              cmd_pitch:
+342   C29A FE 01                    cp      1
+343   C29C 20 2F                    jr      nz, pitch_bad
+344   C29E DD 5E 00                 ld      e, (ix + 0)
+345   C2A1 DD 56 01                 ld      d, (ix + 1)
+346   C2A4 7A                       ld      a, d
+347   C2A5 B3                       or      e
+348   C2A6 01 00 00                 ld      bc, 0           ; 0: the usual (the marker cleared)
+349   C2A9 28 08                    jr      z, pitch_set
+350   C2AB CD 61 C3                 call    v3_pitch
+351   C2AE 30 1D                    jr      nc, pitch_bad
+352   C2B0 4F                       ld      c, a
+353   C2B1 3E 5A                    ld      a, #5A
+354   C2B3              pitch_set:
+355   C2B3 F3                       di
+356   C2B4 C5                       push    bc
+357   C2B5 01 C7 7F                 ld      bc, #7FC7
+358   C2B8 ED 49                    out     (c), c
+359   C2BA C1                       pop     bc
+360   C2BB 21 FC 7F                 ld      hl, PITCHAT
+361   C2BE 77                       ld      (hl), a
+362   C2BF 23                       inc     hl
+363   C2C0 36 C8                    ld      (hl), #C8
+364   C2C2 23                       inc     hl
+365   C2C3 71                       ld      (hl), c
+366   C2C4 23                       inc     hl
+367   C2C5 70                       ld      (hl), b
+368   C2C6 01 C0 7F                 ld      bc, #7FC0
+369   C2C9 ED 49                    out     (c), c
+370   C2CB FB                       ei
+371   C2CC C9                       ret
+372   C2CD              pitch_bad:
+373   C2CD 21 D3 C2                 ld      hl, msg_pitch
+374   C2D0 C3 12 C1                 jp      print
+375   C2D3 55 73 65 20  msg_pitch:  db      "Use |PITCH,n (62 to 250 Hz; 0 the usual)", 13, 10, 0
+375   C2D7 7C 50 49 54
+375   C2DB 43 48 2C 6E
+375   C2DF 20 28 36 32
+375   C2E3 20 74 6F 20
+375   C2E7 32 35 30 20
+375   C2EB 48 7A 3B 20
+375   C2EF 30 20 74 68
+375   C2F3 65 20 75 73
+375   C2F7 75 61 6C 29
+375   C2FB 0D 0A 00
+376   C2FE
+377   C2FE              ; print_num: HL in decimal, no leading noughts
+378   C2FE              print_num:
+379   C2FE 06 00                    ld      b, 0            ; (B: a digit printed yet)
+380   C300 11 10 27                 ld      de, 10000
+381   C303 CD 1E C3                 call    pn_digit
+382   C306 11 E8 03                 ld      de, 1000
+383   C309 CD 1E C3                 call    pn_digit
+384   C30C 11 64 00                 ld      de, 100
+385   C30F CD 1E C3                 call    pn_digit
+386   C312 11 0A 00                 ld      de, 10
+387   C315 CD 1E C3                 call    pn_digit
+388   C318 7D                       ld      a, l
+389   C319 C6 30                    add     a, "0"
+390   C31B C3 5A BB                 jp      TXT_OUTPUT
+391   C31E              pn_digit:
+392   C31E 3E 2F                    ld      a, "0" - 1
+393   C320              pn_1:
+394   C320 3C                       inc     a
+395   C321 B7                       or      a
+396   C322 ED 52                    sbc     hl, de
+397   C324 30 FA                    jr      nc, pn_1
+398   C326 19                       add     hl, de
+399   C327 FE 30                    cp      "0"
+400   C329 20 03                    jr      nz, pn_2
+401   C32B 04                       inc     b
+402   C32C 05                       dec     b
+403   C32D C8                       ret     z               ; a leading nought: not printed
+404   C32E              pn_2:
+405   C32E 06 01                    ld      b, 1
+406   C330 E5                       push    hl
+407   C331 C5                       push    bc
+408   C332 CD 5A BB                 call    TXT_OUTPUT
+409   C335 C1                       pop     bc
+410   C336 E1                       pop     hl
+411   C337 C9                       ret
+412   C338
+413   C338              ; print_dec: A in decimal
+414   C338              print_dec:
+415   C338 0E 64                    ld      c, 100
+416   C33A CD 47 C3                 call    pd_digit
+417   C33D 0E 0A                    ld      c, 10
+418   C33F CD 47 C3                 call    pd_digit
+419   C342 C6 30                    add     a, "0"
+420   C344 C3 5A BB                 jp      TXT_OUTPUT
+421   C347              pd_digit:
+422   C347 06 2F                    ld      b, "0" - 1
+423   C349              pd_1:
+424   C349 04                       inc     b
+425   C34A 91                       sub     c
+426   C34B 30 FC                    jr      nc, pd_1
+427   C34D 81                       add     a, c
+428   C34E F5                       push    af
+429   C34F 78                       ld      a, b
+430   C350 CD 5A BB                 call    TXT_OUTPUT
+431   C353 F1                       pop     af
+432   C354 C9                       ret
+433   C355
+434   C355                          include "v3front.asm"
+# file opened: v3front.asm
+  1+  C355              ; v3front.asm - CPC SPEECH v3's text end: the text made ready and turned into phoneme codes
+  2+  C355              ; with the NRL rules (core.asm, the same as the v1 ROMs'), the codes kept for src/v3core.asm.
+  3+  C355              ; (c) 2026 Cyborg Unicorn Pty Ltd - MIT License
+  4+  C355              ;
+  5+  C355              ; Included by each machine's program, with build/gen/rules.inc. IY: the variables (V_*), whose
+  6+  C355              ; V_P is a page P of RAM: P+3 the text made ready (256 bytes), P+4 and P+5 the codes (up to 511,
+  7+  C355              ; then 255).
+  8+  C355              ;   v3_text   IX: a string's descriptor's address (as BASIC's: the length, then the address)
+  9+  C355              ;             -> the codes at P+4 (get_text, translate)
+ 10+  C355              ;   v3_phon   the same for phoneme names (|SAYP: "HH EH L OW", , and . pauses)
+ 11+  C355              ;   then v3_start with HL = P+4 * 256 (v3core.asm)
+ 12+  C355              ;   v3_pitch  DE: Hz (62-250) -> A the beat at the start, B how much longer by the end (v3_p0,
+ 13+  C355              ;             v3_span), carry set; carry clear for any other Hz
+ 14+  C355
+ 15+  C355                          include "v3vars.inc"
+# file opened: v3vars.inc
+  1++ C355              ; v3vars.inc - CPC SPEECH v3's variables, IY+ (core.asm's, as in speech.asm, then v3's)
+  2++ C355              ; (c) 2026 Cyborg Unicorn Pty Ltd - MIT License
+  3++ C355                          ifndef  V3VARS_INC
+  4++ C355 ~                        define  V3VARS_INC
+  5++ C355 ~            V_P         equ     0               ; page P (its high byte)
+  6++ C355 ~            V_OWN       equ     1               ; (the CPC ROM's slot)
+  7++ C355 ~            V_MODE      equ     2
+  8++ C355 ~            V_PH        equ     3
+  9++ C355 ~            V_DIR       equ     5               ; rule matching: 1 forwards, 255 backwards
+ 10++ C355 ~            V_RULE      equ     6               ; (2) the rule being tried
+ 11++ C355 ~            V_LP        equ     8               ; (2) its LEFT
+ 12++ C355 ~            V_LN        equ     10
+ 13++ C355 ~            V_MP        equ     11              ; (2) its MATCH
+ 14++ C355 ~            V_MN        equ     13
+ 15++ C355 ~            V_RP        equ     14              ; (2) its RIGHT
+ 16++ C355 ~            V_RN        equ     16
+ 17++ C355 ~            V_PP        equ     17              ; (2) its phonemes
+ 18++ C355 ~            V_PN        equ     19
+ 19++ C355 ~            V_NEXT      equ     20              ; (2) the rule after it
+ 20++ C355 ~            V_POS       equ     22              ; (2) the place in the text
+ 21++ C355 ~            V_OUT       equ     24              ; (2) where the next code goes
+ 22++ C355 ~            V_DROM      equ     26              ; (the CPC: the data ROM's slot)
+ 23++ C355 ~            V_DESC      equ     27              ; (3: the CPC) the text's descriptor: its length, its address
+ 24++ C355 ~            V_PARM      equ     30              ; (2: the CPC) IX's word: V_DESC's address
+ 25++ C355 ~            V_SIZE      equ     32
+ 26++ C355 ~
+ 27++ C355 ~            ; DIAGB colour: (the diagnostic build, -DDIAG) the border to a hardware colour; BC, AF kept
+ 28++ C355 ~            DG_RED      equ     #4C
+ 29++ C355 ~            DG_YELLOW   equ     #4A
+ 30++ C355 ~            DG_GREEN    equ     #52
+ 31++ C355 ~            DG_BLUE     equ     #55
+ 32++ C355 ~            DG_CYAN     equ     #53
+ 33++ C355 ~            DG_MAGENTA  equ     #4D
+ 34++ C355 ~            DG_WHITE    equ     #4B
+ 35++ C355 ~                        macro   DIAGB colour
+ 36++ C355 ~                        ifdef   DIAG
+ 37++ C355 ~                        push    bc
+ 38++ C355 ~                        ld      bc, #7F10
+ 39++ C355 ~                        out     (c), c
+ 40++ C355 ~                        ld      c, colour
+ 41++ C355 ~                        out     (c), c
+ 42++ C355 ~                        pop     bc
+ 43++ C355 ~                        endif
+ 44++ C355 ~                        endm
+ 45++ C355                          endif
+ 46++ C355
+# file closed: v3vars.inc
+ 16+  C355
+ 17+  C355              v3_text:
+ 18+  C355 CD CA C3                 call    get_text
+ 19+  C358 C3 95 C4                 jp      translate
+ 20+  C35B              v3_phon:
+ 21+  C35B CD CA C3                 call    get_text
+ 22+  C35E C3 29 C7                 jp      phonemes
+ 23+  C361
+ 24+  C361              ; ---- v3_pitch: the beat 7812.5 / Hz and 7812.5 / (0.89 Hz), each to the nearest sample (as
+ 25+  C361              ; tools/v3model.py) ----
+ 26+  C361              v3_pitch:
+ 27+  C361 7A                       ld      a, d
+ 28+  C362 B7                       or      a
+ 29+  C363 C0                       ret     nz              ; (carry clear)
+ 30+  C364 7B                       ld      a, e
+ 31+  C365 FE 3E                    cp      62
+ 32+  C367 3F                       ccf
+ 33+  C368 D0                       ret     nc
+ 34+  C369 FE FB                    cp      251
+ 35+  C36B D0                       ret     nc
+ 36+  C36C 21 09 3D                 ld      hl, 15625       ; 2 x 7812.5: (15625 / Hz + 1) / 2
+ 37+  C36F CD 7F C3                 call    vp_div
+ 38+  C372 4D                       ld      c, l
+ 39+  C373 21 94 44                 ld      hl, 17556       ; 2 x 7812.5 / 0.89
+ 40+  C376 CD 7F C3                 call    vp_div
+ 41+  C379 7D                       ld      a, l
+ 42+  C37A 91                       sub     c
+ 43+  C37B 47                       ld      b, a
+ 44+  C37C 79                       ld      a, c
+ 45+  C37D 37                       scf
+ 46+  C37E C9                       ret
+ 47+  C37F              vp_div:
+ 48+  C37F C5                       push    bc
+ 49+  C380 06 10                    ld      b, 16
+ 50+  C382 AF                       xor     a
+ 51+  C383              vp_d1:
+ 52+  C383 29                       add     hl, hl
+ 53+  C384 17                       rla
+ 54+  C385 38 03                    jr      c, vp_d3        ; (past 255: more than E for certain)
+ 55+  C387 BB                       cp      e
+ 56+  C388 38 02                    jr      c, vp_d2
+ 57+  C38A              vp_d3:
+ 58+  C38A 93                       sub     e
+ 59+  C38B 2C                       inc     l
+ 60+  C38C              vp_d2:
+ 61+  C38C 10 F5                    djnz    vp_d1
+ 62+  C38E 23                       inc     hl              ; to the nearest: (x + 1) / 2
+ 63+  C38F CB 3C                    srl     h
+ 64+  C391 CB 1D                    rr      l
+ 65+  C393 C1                       pop     bc
+ 66+  C394 C9                       ret
+ 67+  C395
+ 68+  C395              ; ---- out_*: the codes, as they are, from P+4 (at most 511, then 255) ----
+ 69+  C395              out_start:
+ 70+  C395 FD 7E 00                 ld      a, (iy+V_P)
+ 71+  C398 C6 04                    add     a, 4
+ 72+  C39A FD 77 19                 ld      (iy+V_OUT+1), a
+ 73+  C39D FD 36 18 00              ld      (iy+V_OUT), 0
+ 74+  C3A1 C9                       ret
+ 75+  C3A2              out_code:
+ 76+  C3A2 E5                       push    hl
+ 77+  C3A3 FD 6E 18                 ld      l, (iy+V_OUT)
+ 78+  C3A6 FD 66 19                 ld      h, (iy+V_OUT+1)
+ 79+  C3A9 47                       ld      b, a
+ 80+  C3AA FD 7E 00                 ld      a, (iy+V_P)     ; full: the last place (P+5, 255) is for the end
+ 81+  C3AD C6 05                    add     a, 5
+ 82+  C3AF BC                       cp      h
+ 83+  C3B0 20 05                    jr      nz, oc_room
+ 84+  C3B2 7D                       ld      a, l
+ 85+  C3B3 FE FF                    cp      255
+ 86+  C3B5 28 08                    jr      z, oc_full
+ 87+  C3B7              oc_room:
+ 88+  C3B7 70                       ld      (hl), b
+ 89+  C3B8 23                       inc     hl
+ 90+  C3B9 FD 75 18                 ld      (iy+V_OUT), l
+ 91+  C3BC FD 74 19                 ld      (iy+V_OUT+1), h
+ 92+  C3BF              oc_full:
+ 93+  C3BF E1                       pop     hl
+ 94+  C3C0 C9                       ret
+ 95+  C3C1              out_end:
+ 96+  C3C1 FD 6E 18                 ld      l, (iy+V_OUT)
+ 97+  C3C4 FD 66 19                 ld      h, (iy+V_OUT+1)
+ 98+  C3C7 36 FF                    ld      (hl), 255
+ 99+  C3C9 C9                       ret
+100+  C3CA
+101+  C3CA                          include "core.asm"
+# file opened: core.asm
+  1++ C3CA              ; core.asm - CPC SPEECH's shared part (the ROM, speech.asm, and the Plus's, speechp.asm):
+  2++ C3CA              ; the text made ready, the NRL rules, |SAYP's phoneme names. It writes its codes with out_start,
+  3++ C3CA              ; out_code and out_end, which each includes itself. IY: the variables, P their page (V_P)
+  4++ C3CA              ; (c) 2026 Cyborg Unicorn Pty Ltd
+  5++ C3CA
+  6++ C3CA              ; get_text: the string (IX: its descriptor's address) made ready in P+&300: capitals, digits as
+  7++ C3CA              ; words, a space round every run of other characters, spaces squeezed to one, a space at each
+  8++ C3CA              ; end, 0 before and after. At most 250 characters
+  9++ C3CA              get_text:
+ 10++ C3CA DD 6E 00                 ld      l, (ix+0)
+ 11++ C3CD DD 66 01                 ld      h, (ix+1)
+ 12++ C3D0 4E                       ld      c, (hl)         ; the length
+ 13++ C3D1 23                       inc     hl
+ 14++ C3D2 5E                       ld      e, (hl)
+ 15++ C3D3 23                       inc     hl
+ 16++ C3D4 56                       ld      d, (hl)         ; DE: the characters
+ 17++ C3D5 FD 7E 00                 ld      a, (iy+V_P)
+ 18++ C3D8 C6 03                    add     a, 3
+ 19++ C3DA 67                       ld      h, a
+ 20++ C3DB 2E 00                    ld      l, 0
+ 21++ C3DD 36 00                    ld      (hl), 0         ; the guard before
+ 22++ C3DF 2C                       inc     l
+ 23++ C3E0 36 20                    ld      (hl), " "
+ 24++ C3E2 2C                       inc     l
+ 25++ C3E3              gt_loop:
+ 26++ C3E3 79                       ld      a, c
+ 27++ C3E4 B7                       or      a
+ 28++ C3E5 28 60                    jr      z, gt_end
+ 29++ C3E7 0D                       dec     c
+ 30++ C3E8 1A                       ld      a, (de)
+ 31++ C3E9 13                       inc     de
+ 32++ C3EA FE 61                    cp      "a"
+ 33++ C3EC 38 06                    jr      c, gt_1
+ 34++ C3EE FE 7B                    cp      "z" + 1
+ 35++ C3F0 30 02                    jr      nc, gt_1
+ 36++ C3F2 E6 DF                    and     #DF             ; a small letter: a capital
+ 37++ C3F4              gt_1:
+ 38++ C3F4 FE 09                    cp      9
+ 39++ C3F6 28 48                    jr      z, gt_sp
+ 40++ C3F8 FE 0D                    cp      13
+ 41++ C3FA 28 44                    jr      z, gt_sp
+ 42++ C3FC FE 0A                    cp      10
+ 43++ C3FE 28 40                    jr      z, gt_sp
+ 44++ C400 FE 20                    cp      " "
+ 45++ C402 28 3C                    jr      z, gt_sp
+ 46++ C404 FE 41                    cp      "A"
+ 47++ C406 38 04                    jr      c, gt_other
+ 48++ C408 FE 5B                    cp      "Z" + 1
+ 49++ C40A 38 36                    jr      c, gt_put
+ 50++ C40C              gt_other:
+ 51++ C40C FE 80                    cp      128
+ 52++ C40E 30 D3                    jr      nc, gt_loop     ; (not ASCII: dropped)
+ 53++ C410 F5                       push    af
+ 54++ C411 3E 20                    ld      a, " "
+ 55++ C413 CD 4F C4                 call    gt_add
+ 56++ C416 F1                       pop     af
+ 57++ C417 FE 30                    cp      "0"
+ 58++ C419 38 22                    jr      c, gt_o1
+ 59++ C41B FE 3A                    cp      "9" + 1
+ 60++ C41D 30 1E                    jr      nc, gt_o1
+ 61++ C41F                          ; a digit: its word
+ 62++ C41F D5                       push    de
+ 63++ C420 D6 30                    sub     "0"
+ 64++ C422 11 63 C4                 ld      de, digits
+ 65++ C425 B7                       or      a
+ 66++ C426 28 08                    jr      z, gt_d2
+ 67++ C428 47                       ld      b, a
+ 68++ C429              gt_d1:
+ 69++ C429 1A                       ld      a, (de)
+ 70++ C42A 13                       inc     de
+ 71++ C42B B7                       or      a
+ 72++ C42C 20 FB                    jr      nz, gt_d1
+ 73++ C42E 10 F9                    djnz    gt_d1
+ 74++ C430              gt_d2:
+ 75++ C430 1A                       ld      a, (de)
+ 76++ C431 B7                       or      a
+ 77++ C432 28 06                    jr      z, gt_d3
+ 78++ C434 CD 4F C4                 call    gt_add
+ 79++ C437 13                       inc     de
+ 80++ C438 18 F6                    jr      gt_d2
+ 81++ C43A              gt_d3:
+ 82++ C43A D1                       pop     de
+ 83++ C43B 18 03                    jr      gt_sp
+ 84++ C43D              gt_o1:
+ 85++ C43D CD 4F C4                 call    gt_add
+ 86++ C440              gt_sp:
+ 87++ C440 3E 20                    ld      a, " "
+ 88++ C442              gt_put:
+ 89++ C442 CD 4F C4                 call    gt_add
+ 90++ C445 18 9C                    jr      gt_loop
+ 91++ C447              gt_end:
+ 92++ C447 3E 20                    ld      a, " "
+ 93++ C449 CD 4F C4                 call    gt_add
+ 94++ C44C 36 00                    ld      (hl), 0         ; the guard after
+ 95++ C44E C9                       ret
+ 96++ C44F              ; gt_add: A into the text (a space after a space is not added; full at 250)
+ 97++ C44F              gt_add:
+ 98++ C44F FE 20                    cp      " "
+ 99++ C451 20 08                    jr      nz, gt_a1
+100++ C453 2D                       dec     l
+101++ C454 7E                       ld      a, (hl)
+102++ C455 2C                       inc     l
+103++ C456 FE 20                    cp      " "
+104++ C458 C8                       ret     z
+105++ C459 3E 20                    ld      a, " "
+106++ C45B              gt_a1:
+107++ C45B 47                       ld      b, a
+108++ C45C 7D                       ld      a, l
+109++ C45D FE FB                    cp      251
+110++ C45F D0                       ret     nc
+111++ C460 70                       ld      (hl), b
+112++ C461 2C                       inc     l
+113++ C462 C9                       ret
+114++ C463 5A 45 52 4F  digits:     db      "ZERO", 0, "ONE", 0, "TWO", 0, "THREE", 0, "FOUR", 0
+114++ C467 00 4F 4E 45
+114++ C46B 00 54 57 4F
+114++ C46F 00 54 48 52
+114++ C473 45 45 00 46
+114++ C477 4F 55 52 00
+115++ C47B 46 49 56 45              db      "FIVE", 0, "SIX", 0, "SEVEN", 0, "EIGHT", 0, "NINE", 0
+115++ C47F 00 53 49 58
+115++ C483 00 53 45 56
+115++ C487 45 4E 00 45
+115++ C48B 49 47 48 54
+115++ C48F 00 4E 49 4E
+115++ C493 45 00
+116++ C495
+117++ C495              ; ---- translate: the text (P+&300) to sounds with the rules ----
+118++ C495              translate:
+119++ C495 CD 95 C3                 call    out_start
+120++ C498 FD 7E 00                 ld      a, (iy+V_P)
+121++ C49B C6 03                    add     a, 3
+122++ C49D 67                       ld      h, a
+123++ C49E 2E 02                    ld      l, 2            ; after the space at the start
+124++ C4A0              tr_loop:
+125++ C4A0 7E                       ld      a, (hl)
+126++ C4A1 B7                       or      a
+127++ C4A2 CA C1 C3                 jp      z, out_end      ; the guard: done
+128++ C4A5 FD 75 16                 ld      (iy+V_POS), l
+129++ C4A8 FD 74 17                 ld      (iy+V_POS+1), h
+130++ C4AB                          ; its rules: A-Z, or the rest
+131++ C4AB D6 41                    sub     "A"
+132++ C4AD 38 04                    jr      c, tr_rest
+133++ C4AF FE 1A                    cp      26
+134++ C4B1 38 02                    jr      c, tr_grp
+135++ C4B3              tr_rest:
+136++ C4B3 3E 1A                    ld      a, 26
+137++ C4B5              tr_grp:
+138++ C4B5 87                       add     a, a
+139++ C4B6 5F                       ld      e, a
+140++ C4B7 16 00                    ld      d, 0
+141++ C4B9 21 05 C8                 ld      hl, rules_groups
+142++ C4BC 19                       add     hl, de
+143++ C4BD 5E                       ld      e, (hl)
+144++ C4BE 23                       inc     hl
+145++ C4BF 56                       ld      d, (hl)
+146++ C4C0 EB                       ex      de, hl          ; HL: the group's first rule
+147++ C4C1              tr_rule:
+148++ C4C1 7E                       ld      a, (hl)
+149++ C4C2 FE FF                    cp      255
+150++ C4C4 CA 71 C5                 jp      z, tr_none
+151++ C4C7                          ; its parts
+152++ C4C7 FD 77 0A                 ld      (iy+V_LN), a
+153++ C4CA 23                       inc     hl
+154++ C4CB FD 75 08                 ld      (iy+V_LP), l
+155++ C4CE FD 74 09                 ld      (iy+V_LP+1), h
+156++ C4D1 CD 7B C5                 call    skip_a
+157++ C4D4 7E                       ld      a, (hl)
+158++ C4D5 FD 77 0D                 ld      (iy+V_MN), a
+159++ C4D8 23                       inc     hl
+160++ C4D9 FD 75 0B                 ld      (iy+V_MP), l
+161++ C4DC FD 74 0C                 ld      (iy+V_MP+1), h
+162++ C4DF CD 7B C5                 call    skip_a
+163++ C4E2 7E                       ld      a, (hl)
+164++ C4E3 FD 77 10                 ld      (iy+V_RN), a
+165++ C4E6 23                       inc     hl
+166++ C4E7 FD 75 0E                 ld      (iy+V_RP), l
+167++ C4EA FD 74 0F                 ld      (iy+V_RP+1), h
+168++ C4ED CD 7B C5                 call    skip_a
+169++ C4F0 7E                       ld      a, (hl)
+170++ C4F1 FD 77 13                 ld      (iy+V_PN), a
+171++ C4F4 23                       inc     hl
+172++ C4F5 FD 75 11                 ld      (iy+V_PP), l
+173++ C4F8 FD 74 12                 ld      (iy+V_PP+1), h
+174++ C4FB CD 7B C5                 call    skip_a
+175++ C4FE FD 75 14                 ld      (iy+V_NEXT), l
+176++ C501 FD 74 15                 ld      (iy+V_NEXT+1), h
+177++ C504                          ; MATCH at the place?
+178++ C504 FD 5E 0B                 ld      e, (iy+V_MP)
+179++ C507 FD 56 0C                 ld      d, (iy+V_MP+1)
+180++ C50A FD 6E 16                 ld      l, (iy+V_POS)
+181++ C50D FD 66 17                 ld      h, (iy+V_POS+1)
+182++ C510 FD 46 0D                 ld      b, (iy+V_MN)
+183++ C513              tr_m:
+184++ C513 1A                       ld      a, (de)
+185++ C514 BE                       cp      (hl)
+186++ C515 20 51                    jr      nz, tr_no
+187++ C517 13                       inc     de
+188++ C518 23                       inc     hl
+189++ C519 10 F8                    djnz    tr_m
+190++ C51B                          ; RIGHT, from the place after MATCH, forwards
+191++ C51B FD 5E 0E                 ld      e, (iy+V_RP)
+192++ C51E FD 56 0F                 ld      d, (iy+V_RP+1)
+193++ C521 FD 46 10                 ld      b, (iy+V_RN)
+194++ C524 0E 01                    ld      c, 1
+195++ C526 CD 80 C5                 call    ctx
+196++ C529 30 3D                    jr      nc, tr_no
+197++ C52B                          ; LEFT, from the place before it, backwards
+198++ C52B FD 6E 16                 ld      l, (iy+V_POS)
+199++ C52E FD 66 17                 ld      h, (iy+V_POS+1)
+200++ C531 2B                       dec     hl
+201++ C532 FD 5E 08                 ld      e, (iy+V_LP)
+202++ C535 FD 56 09                 ld      d, (iy+V_LP+1)
+203++ C538 FD 46 0A                 ld      b, (iy+V_LN)
+204++ C53B 0E FF                    ld      c, 255
+205++ C53D CD 80 C5                 call    ctx
+206++ C540 30 26                    jr      nc, tr_no
+207++ C542                          ; the rule: its phonemes, and on past MATCH
+208++ C542 FD 6E 11                 ld      l, (iy+V_PP)
+209++ C545 FD 66 12                 ld      h, (iy+V_PP+1)
+210++ C548 FD 46 13                 ld      b, (iy+V_PN)
+211++ C54B 78                       ld      a, b
+212++ C54C B7                       or      a
+213++ C54D 28 0B                    jr      z, tr_p2
+214++ C54F              tr_p1:
+215++ C54F 7E                       ld      a, (hl)
+216++ C550 E5                       push    hl
+217++ C551 C5                       push    bc
+218++ C552 CD A2 C3                 call    out_code
+219++ C555 C1                       pop     bc
+220++ C556 E1                       pop     hl
+221++ C557 23                       inc     hl
+222++ C558 10 F5                    djnz    tr_p1
+223++ C55A              tr_p2:
+224++ C55A FD 6E 16                 ld      l, (iy+V_POS)
+225++ C55D FD 66 17                 ld      h, (iy+V_POS+1)
+226++ C560 7D                       ld      a, l
+227++ C561 FD 86 0D                 add     a, (iy+V_MN)
+228++ C564 6F                       ld      l, a
+229++ C565 C3 A0 C4                 jp      tr_loop
+230++ C568              tr_no:
+231++ C568 FD 6E 14                 ld      l, (iy+V_NEXT)
+232++ C56B FD 66 15                 ld      h, (iy+V_NEXT+1)
+233++ C56E C3 C1 C4                 jp      tr_rule
+234++ C571              tr_none:
+235++ C571 FD 6E 16                 ld      l, (iy+V_POS)   ; no rule: the character is skipped
+236++ C574 FD 66 17                 ld      h, (iy+V_POS+1)
+237++ C577 2C                       inc     l
+238++ C578 C3 A0 C4                 jp      tr_loop
+239++ C57B              skip_a:
+240++ C57B 85                       add     a, l            ; HL += A
+241++ C57C 6F                       ld      l, a
+242++ C57D D0                       ret     nc
+243++ C57E 24                       inc     h
+244++ C57F C9                       ret
+245++ C580
+246++ C580              ; ---- ctx: does the context (DE, B characters) match at HL, stepping by C (1, 255)?
+247++ C580              ; Carry set if it does. It tries every way # and : can match (backtracking, as the rules mean)
+248++ C580              ctx:
+249++ C580 78                       ld      a, b
+250++ C581 B7                       or      a
+251++ C582 37                       scf
+252++ C583 C8                       ret     z
+253++ C584 1A                       ld      a, (de)
+254++ C585 FE 23                    cp      "#"
+255++ C587 28 47                    jr      z, cx_hash
+256++ C589 FE 3A                    cp      ":"
+257++ C58B 28 4D                    jr      z, cx_colon
+258++ C58D FE 5E                    cp      "^"
+259++ C58F 28 23                    jr      z, cx_cons
+260++ C591 FE 2E                    cp      "."
+261++ C593 28 27                    jr      z, cx_voiced
+262++ C595 FE 2B                    cp      "+"
+263++ C597 28 2D                    jr      z, cx_front
+264++ C599 FE 26                    cp      "&"
+265++ C59B CA 21 C6                 jp      z, cx_amp
+266++ C59E FE 40                    cp      "@"
+267++ C5A0 CA 27 C6                 jp      z, cx_at
+268++ C5A3 FE 25                    cp      "%"
+269++ C5A5 CA 2D C6                 jp      z, cx_pct
+270++ C5A8 BE                       cp      (hl)            ; anything else: itself
+271++ C5A9 20 07                    jr      nz, cx_fail
+272++ C5AB              cx_step:
+273++ C5AB CD D7 C6                 call    step
+274++ C5AE 13                       inc     de
+275++ C5AF 05                       dec     b
+276++ C5B0 18 CE                    jr      ctx
+277++ C5B2              cx_fail:
+278++ C5B2 B7                       or      a
+279++ C5B3 C9                       ret
+280++ C5B4              cx_cons:
+281++ C5B4 7E                       ld      a, (hl)
+282++ C5B5 CD 07 C7                 call    is_cons
+283++ C5B8 30 F8                    jr      nc, cx_fail
+284++ C5BA 18 EF                    jr      cx_step
+285++ C5BC              cx_voiced:
+286++ C5BC 7E                       ld      a, (hl)
+287++ C5BD CD E7 C6                 call    classes
+288++ C5C0 E6 04                    and     4
+289++ C5C2 28 EE                    jr      z, cx_fail
+290++ C5C4 18 E5                    jr      cx_step
+291++ C5C6              cx_front:
+292++ C5C6 7E                       ld      a, (hl)
+293++ C5C7 CD E7 C6                 call    classes
+294++ C5CA E6 08                    and     8
+295++ C5CC 28 E4                    jr      z, cx_fail
+296++ C5CE 18 DB                    jr      cx_step
+297++ C5D0              ; # : one or more vowels, the most first
+298++ C5D0              cx_hash:
+299++ C5D0 7E                       ld      a, (hl)
+300++ C5D1 CD FF C6                 call    is_vowel
+301++ C5D4 30 DC                    jr      nc, cx_fail
+302++ C5D6 3E 01                    ld      a, 1            ; the least it may take
+303++ C5D8 18 01                    jr      cx_run
+304++ C5DA              ; : : any number of consonants, the most first, none last
+305++ C5DA              cx_colon:
+306++ C5DA AF                       xor     a
+307++ C5DB              cx_run:
+308++ C5DB F5                       push    af              ; the least
+309++ C5DC 1A                       ld      a, (de)
+310++ C5DD DD 6F                    ld      ixl, a          ; "#" or ":"
+311++ C5DF D5                       push    de
+312++ C5E0 1E 00                    ld      e, 0            ; count the run, HL after it
+313++ C5E2              cx_cnt:
+314++ C5E2 DD 7D                    ld      a, ixl
+315++ C5E4 FE 23                    cp      "#"
+316++ C5E6 7E                       ld      a, (hl)
+317++ C5E7 20 05                    jr      nz, cx_c1
+318++ C5E9 CD FF C6                 call    is_vowel
+319++ C5EC 18 03                    jr      cx_c2
+320++ C5EE              cx_c1:
+321++ C5EE CD 07 C7                 call    is_cons
+322++ C5F1              cx_c2:
+323++ C5F1 30 06                    jr      nc, cx_c3
+324++ C5F3 CD D7 C6                 call    step
+325++ C5F6 1C                       inc     e
+326++ C5F7 18 E9                    jr      cx_cnt
+327++ C5F9              cx_c3:
+328++ C5F9 7B                       ld      a, e
+329++ C5FA D1                       pop     de
+330++ C5FB              cx_try:                             ; A: how many it takes; on the stack: the least
+331++ C5FB F5                       push    af
+332++ C5FC E5                       push    hl
+333++ C5FD D5                       push    de
+334++ C5FE C5                       push    bc
+335++ C5FF 13                       inc     de
+336++ C600 05                       dec     b
+337++ C601 CD 80 C5                 call    ctx
+338++ C604 C1                       pop     bc
+339++ C605 D1                       pop     de
+340++ C606 E1                       pop     hl
+341++ C607 38 11                    jr      c, cx_ok
+342++ C609 F1                       pop     af
+343++ C60A DD 67                    ld      ixh, a          ; one fewer, unless that was the least
+344++ C60C F1                       pop     af
+345++ C60D F5                       push    af
+346++ C60E DD BC                    cp      ixh
+347++ C610 28 0C                    jr      z, cx_none
+348++ C612 DD 7C                    ld      a, ixh
+349++ C614 3D                       dec     a
+350++ C615 CD DF C6                 call    unstep
+351++ C618 18 E1                    jr      cx_try
+352++ C61A              cx_ok:
+353++ C61A F1                       pop     af
+354++ C61B F1                       pop     af
+355++ C61C 37                       scf
+356++ C61D C9                       ret
+357++ C61E              cx_none:
+358++ C61E F1                       pop     af
+359++ C61F B7                       or      a
+360++ C620 C9                       ret
+361++ C621
+362++ C621              ; & @ % : one of a list of strings (the rules' order), each tried in turn
+363++ C621              cx_amp:
+364++ C621 DD 21 96 C6              ld      ix, amp_list
+365++ C625 18 0F                    jr      cx_alt
+366++ C627              cx_at:
+367++ C627 DD 21 A9 C6              ld      ix, at_list
+368++ C62B 18 09                    jr      cx_alt
+369++ C62D              cx_pct:
+370++ C62D CB 79                    bit     7, c            ; (only in RIGHT)
+371++ C62F C2 B2 C5                 jp      nz, cx_fail
+372++ C632 DD 21 C3 C6              ld      ix, pct_list
+373++ C636              cx_alt:
+374++ C636 DD 7E 00                 ld      a, (ix+0)
+375++ C639 B7                       or      a
+376++ C63A CA B2 C5                 jp      z, cx_fail
+377++ C63D E5                       push    hl
+378++ C63E CD 64 C6                 call    has
+379++ C641 30 0F                    jr      nc, cx_an
+380++ C643 DD E5                    push    ix
+381++ C645 D5                       push    de
+382++ C646 C5                       push    bc
+383++ C647 13                       inc     de
+384++ C648 05                       dec     b
+385++ C649 CD 80 C5                 call    ctx
+386++ C64C C1                       pop     bc
+387++ C64D D1                       pop     de
+388++ C64E DD E1                    pop     ix
+389++ C650 38 0F                    jr      c, cx_aok
+390++ C652              cx_an:
+391++ C652 E1                       pop     hl
+392++ C653 DD 7E 00                 ld      a, (ix+0)
+393++ C656 3C                       inc     a
+394++ C657 DD 85                    add     a, ixl
+395++ C659 DD 6F                    ld      ixl, a
+396++ C65B 30 D9                    jr      nc, cx_alt
+397++ C65D DD 24                    inc     ixh
+398++ C65F 18 D5                    jr      cx_alt
+399++ C661              cx_aok:
+400++ C661 E1                       pop     hl
+401++ C662 37                       scf
+402++ C663 C9                       ret
+403++ C664              ; has: is the string at IX (length, characters) in the text at HL, going C's way (backwards: it
+404++ C664              ; ends at HL)? Carry set and HL past it if so, else HL kept
+405++ C664              has:
+406++ C664 C5                       push    bc
+407++ C665 D5                       push    de
+408++ C666 E5                       push    hl
+409++ C667 DD 46 00                 ld      b, (ix+0)
+410++ C66A DD E5                    push    ix
+411++ C66C D1                       pop     de
+412++ C66D 13                       inc     de
+413++ C66E CB 79                    bit     7, c
+414++ C670 20 0A                    jr      nz, has_b
+415++ C672              has_f:
+416++ C672 1A                       ld      a, (de)
+417++ C673 BE                       cp      (hl)
+418++ C674 20 1B                    jr      nz, has_no
+419++ C676 13                       inc     de
+420++ C677 23                       inc     hl
+421++ C678 10 F8                    djnz    has_f
+422++ C67A 18 0F                    jr      has_yes
+423++ C67C              has_b:
+424++ C67C 78                       ld      a, b            ; from its last character backwards
+425++ C67D 3D                       dec     a
+426++ C67E 83                       add     a, e
+427++ C67F 5F                       ld      e, a
+428++ C680 30 01                    jr      nc, has_b1
+429++ C682 14                       inc     d
+430++ C683              has_b1:
+431++ C683 1A                       ld      a, (de)
+432++ C684 BE                       cp      (hl)
+433++ C685 20 0A                    jr      nz, has_no
+434++ C687 1B                       dec     de
+435++ C688 2B                       dec     hl
+436++ C689 10 F8                    djnz    has_b1
+437++ C68B              has_yes:
+438++ C68B 33                       inc     sp
+439++ C68C 33                       inc     sp
+440++ C68D D1                       pop     de
+441++ C68E C1                       pop     bc
+442++ C68F 37                       scf
+443++ C690 C9                       ret
+444++ C691              has_no:
+445++ C691 E1                       pop     hl
+446++ C692 D1                       pop     de
+447++ C693 C1                       pop     bc
+448++ C694 B7                       or      a
+449++ C695 C9                       ret
+450++ C696 01 53 01 43  amp_list:   db      1, "S", 1, "C", 1, "G", 1, "Z", 1, "X", 1, "J", 2, "CH", 2, "SH", 0
+450++ C69A 01 47 01 5A
+450++ C69E 01 58 01 4A
+450++ C6A2 02 43 48 02
+450++ C6A6 53 48 00
+451++ C6A9 01 54 01 53  at_list:    db      1, "T", 1, "S", 1, "R", 1, "D", 1, "L", 1, "Z", 1, "N", 1, "J"
+451++ C6AD 01 52 01 44
+451++ C6B1 01 4C 01 5A
+451++ C6B5 01 4E 01 4A
+452++ C6B9 02 54 48 02              db      2, "TH", 2, "CH", 2, "SH", 0
+452++ C6BD 43 48 02 53
+452++ C6C1 48 00
+453++ C6C3 02 45 52 01  pct_list:   db      2, "ER", 1, "E", 2, "ES", 2, "ED", 3, "ING", 3, "ELY", 0
+453++ C6C7 45 02 45 53
+453++ C6CB 02 45 44 03
+453++ C6CF 49 4E 47 03
+453++ C6D3 45 4C 59 00
+454++ C6D7
+455++ C6D7              step:
+456++ C6D7 CB 79                    bit     7, c
+457++ C6D9 20 02                    jr      nz, step_b
+458++ C6DB 23                       inc     hl
+459++ C6DC C9                       ret
+460++ C6DD              step_b:
+461++ C6DD 2B                       dec     hl
+462++ C6DE C9                       ret
+463++ C6DF              unstep:
+464++ C6DF CB 79                    bit     7, c
+465++ C6E1 20 02                    jr      nz, unstep_b
+466++ C6E3 2B                       dec     hl
+467++ C6E4 C9                       ret
+468++ C6E5              unstep_b:
+469++ C6E5 23                       inc     hl
+470++ C6E6 C9                       ret
+471++ C6E7
+472++ C6E7              ; classes: A -> its classes (1 vowel, 2 consonant, 4 voiced consonant, 8 E I Y), 0 if no letter
+473++ C6E7              classes:
+474++ C6E7 FE 41                    cp      "A"
+475++ C6E9 38 12                    jr      c, cl_none
+476++ C6EB FE 5B                    cp      "Z" + 1
+477++ C6ED 30 0E                    jr      nc, cl_none
+478++ C6EF E5                       push    hl
+479++ C6F0 D6 41                    sub     "A"
+480++ C6F2 21 0F C7                 ld      hl, class_tab
+481++ C6F5 85                       add     a, l
+482++ C6F6 6F                       ld      l, a
+483++ C6F7 30 01                    jr      nc, cl_1
+484++ C6F9 24                       inc     h
+485++ C6FA              cl_1:
+486++ C6FA 7E                       ld      a, (hl)
+487++ C6FB E1                       pop     hl
+488++ C6FC C9                       ret
+489++ C6FD              cl_none:
+490++ C6FD AF                       xor     a
+491++ C6FE C9                       ret
+492++ C6FF              is_vowel:
+493++ C6FF CD E7 C6                 call    classes
+494++ C702 E6 01                    and     1
+495++ C704 C8                       ret     z
+496++ C705 37                       scf
+497++ C706 C9                       ret
+498++ C707              is_cons:
+499++ C707 CD E7 C6                 call    classes
+500++ C70A E6 02                    and     2
+501++ C70C C8                       ret     z
+502++ C70D 37                       scf
+503++ C70E C9                       ret
+504++ C70F              ;                     A  B  C  D  E   F  G  H  I   J  K  L  M  N  O  P  Q  R  S  T  U  V  W  X  Y   Z
+505++ C70F 01 06 02 06  class_tab:  db        1, 6, 2, 6, 9,  2, 6, 2, 9,  6, 2, 6, 6, 6, 1, 2, 2, 6, 2, 2, 1, 6, 6, 2, 9,  6
+505++ C713 09 02 06 02
+505++ C717 09 06 02 06
+505++ C71B 06 06 01 02
+505++ C71F 02 06 02 02
+505++ C723 01 06 06 02
+505++ C727 09 06
+506++ C729
+507++ C729              ; ---- phonemes: |SAYP's text (P+&300) to sounds: ARPAbet names between spaces; , and . pauses
+508++ C729              phonemes:
+509++ C729 CD 95 C3                 call    out_start
+510++ C72C FD 7E 00                 ld      a, (iy+V_P)
+511++ C72F C6 03                    add     a, 3
+512++ C731 67                       ld      h, a
+513++ C732 2E 01                    ld      l, 1
+514++ C734              ph_loop:
+515++ C734 7E                       ld      a, (hl)
+516++ C735 B7                       or      a
+517++ C736 CA C1 C3                 jp      z, out_end
+518++ C739 FE 20                    cp      " "
+519++ C73B 20 03                    jr      nz, ph_1
+520++ C73D 2C                       inc     l
+521++ C73E 18 F4                    jr      ph_loop
+522++ C740              ph_1:
+523++ C740 FE 2C                    cp      ","
+524++ C742 06 2A                    ld      b, PH_COMMA
+525++ C744 28 4A                    jr      z, ph_pause
+526++ C746 FE 2E                    cp      "."
+527++ C748 06 2B                    ld      b, PH_STOP
+528++ C74A 28 44                    jr      z, ph_pause
+529++ C74C FE 3F                    cp      "?"
+530++ C74E 06 2C                    ld      b, PH_ASK
+531++ C750 28 3E                    jr      z, ph_pause
+532++ C752                          ; a name: up to the next space; look it up
+533++ C752 E5                       push    hl
+534++ C753 11 99 C7                 ld      de, ph_names
+535++ C756 0E 00                    ld      c, 0            ; the code
+536++ C758              ph_find:
+537++ C758 E1                       pop     hl
+538++ C759 E5                       push    hl
+539++ C75A 1A                       ld      a, (de)
+540++ C75B B7                       or      a
+541++ C75C 28 26                    jr      z, ph_unknown
+542++ C75E              ph_cmp:
+543++ C75E 1A                       ld      a, (de)
+544++ C75F B7                       or      a
+545++ C760 28 07                    jr      z, ph_end_name
+546++ C762 BE                       cp      (hl)
+547++ C763 20 17                    jr      nz, ph_skip
+548++ C765 13                       inc     de
+549++ C766 23                       inc     hl
+550++ C767 18 F5                    jr      ph_cmp
+551++ C769              ph_end_name:
+552++ C769 7E                       ld      a, (hl)         ; the name must end here
+553++ C76A FE 20                    cp      " "
+554++ C76C 20 0A                    jr      nz, ph_skip0
+555++ C76E 79                       ld      a, c
+556++ C76F E5                       push    hl
+557++ C770 CD A2 C3                 call    out_code
+558++ C773 E1                       pop     hl
+559++ C774 33                       inc     sp
+560++ C775 33                       inc     sp
+561++ C776 18 BC                    jr      ph_loop
+562++ C778              ph_skip0:
+563++ C778 13                       inc     de
+564++ C779 0C                       inc     c
+565++ C77A 18 DC                    jr      ph_find
+566++ C77C              ph_skip:
+567++ C77C 1A                       ld      a, (de)
+568++ C77D 13                       inc     de
+569++ C77E B7                       or      a
+570++ C77F 20 FB                    jr      nz, ph_skip
+571++ C781 0C                       inc     c
+572++ C782 18 D4                    jr      ph_find
+573++ C784              ph_unknown:
+574++ C784 E1                       pop     hl              ; not a name: skipped to the next space
+575++ C785              ph_u1:
+576++ C785 7E                       ld      a, (hl)
+577++ C786 B7                       or      a
+578++ C787 28 AB                    jr      z, ph_loop
+579++ C789 FE 20                    cp      " "
+580++ C78B 28 A7                    jr      z, ph_loop
+581++ C78D 2C                       inc     l
+582++ C78E 18 F5                    jr      ph_u1
+583++ C790              ph_pause:
+584++ C790 78                       ld      a, b
+585++ C791 E5                       push    hl
+586++ C792 CD A2 C3                 call    out_code
+587++ C795 E1                       pop     hl
+588++ C796 2C                       inc     l
+589++ C797 18 9B                    jr      ph_loop
+590++ C799 41 41 00 41  ph_names:   db      "AA", 0, "AE", 0, "AH", 0, "AO", 0, "AW", 0, "AX", 0, "AY", 0, "EH", 0
+590++ C79D 45 00 41 48
+590++ C7A1 00 41 4F 00
+590++ C7A5 41 57 00 41
+590++ C7A9 58 00 41 59
+590++ C7AD 00 45 48 00
+591++ C7B1 45 52 00 45              db      "ER", 0, "EY", 0, "IH", 0, "IY", 0, "OW", 0, "OY", 0, "UH", 0, "UW", 0
+591++ C7B5 59 00 49 48
+591++ C7B9 00 49 59 00
+591++ C7BD 4F 57 00 4F
+591++ C7C1 59 00 55 48
+591++ C7C5 00 55 57 00
+592++ C7C9 42 00 43 48              db      "B", 0, "CH", 0, "D", 0, "DH", 0, "F", 0, "G", 0, "HH", 0, "JH", 0
+592++ C7CD 00 44 00 44
+592++ C7D1 48 00 46 00
+592++ C7D5 47 00 48 48
+592++ C7D9 00 4A 48 00
+593++ C7DD 4B 00 4C 00              db      "K", 0, "L", 0, "M", 0, "N", 0, "NX", 0, "P", 0, "R", 0, "S", 0
+593++ C7E1 4D 00 4E 00
+593++ C7E5 4E 58 00 50
+593++ C7E9 00 52 00 53
+593++ C7ED 00
+594++ C7EE 53 48 00 54              db      "SH", 0, "T", 0, "TH", 0, "V", 0, "W", 0, "WH", 0, "Y", 0, "Z", 0, "ZH", 0
+594++ C7F2 00 54 48 00
+594++ C7F6 56 00 57 00
+594++ C7FA 57 48 00 59
+594++ C7FE 00 5A 00 5A
+594++ C802 48 00
+595++ C804 00                       db      0
+596++ C805
+# file closed: core.asm
+102+  C805
+# file closed: v3front.asm
+435   C805                          include "../build/gen/rules.inc"
+# file opened: rules.inc
+  1+  C805              ; build/gen/rules.inc - made by tools/mkrules.js (as tools/mkspeech.js makes it) from assets/nrl_rules.json (329 rules)
+  2+  C805              PH_WORD EQU 41
+  3+  C805              PH_COMMA EQU 42
+  4+  C805              PH_STOP EQU 43
+  5+  C805              PH_ASK EQU 44
+  6+  C805              rules_groups:
+  7+  C805 3B C8                    dw rules_body+0
+  8+  C807 7D C9                    dw rules_body+322
+  9+  C809 C0 C9                    dw rules_body+389
+ 10+  C80B 1D CA                    dw rules_body+482
+ 11+  C80D 87 CA                    dw rules_body+588
+ 12+  C80F CA CB                    dw rules_body+911
+ 13+  C811 DB CB                    dw rules_body+928
+ 14+  C813 37 CC                    dw rules_body+1020
+ 15+  C815 6F CC                    dw rules_body+1076
+ 16+  C817 6D CD                    dw rules_body+1330
+ 17+  C819 74 CD                    dw rules_body+1337
+ 18+  C81B 82 CD                    dw rules_body+1351
+ 19+  C81D AF CD                    dw rules_body+1396
+ 20+  C81F C0 CD                    dw rules_body+1413
+ 21+  C821 09 CE                    dw rules_body+1486
+ 22+  C823 CB CF                    dw rules_body+1936
+ 23+  C825 F8 CF                    dw rules_body+1981
+ 24+  C827 13 D0                    dw rules_body+2008
+ 25+  C829 25 D0                    dw rules_body+2026
+ 26+  C82B 06 D1                    dw rules_body+2251
+ 27+  C82D 24 D2                    dw rules_body+2537
+ 28+  C82F A6 D2                    dw rules_body+2667
+ 29+  C831 B8 D2                    dw rules_body+2685
+ 30+  C833 29 D3                    dw rules_body+2798
+ 31+  C835 31 D3                    dw rules_body+2806
+ 32+  C837 9C D3                    dw rules_body+2913
+ 33+  C839 A3 D3                    dw rules_body+2920
+ 34+  C83B              rules_body:
+ 35+  C83B 00 01 41 01              db 0,1,65,1,32,1,5,1,32,3,65,82,69,1,32,2
+ 35+  C83F 20 01 05 01
+ 35+  C843 20 03 41 52
+ 35+  C847 45 01 20 02
+ 36+  C84B 00 1E 01 20              db 0,30,1,32,2,65,82,1,79,2,5,30,0,2,65,82
+ 36+  C84F 02 41 52 01
+ 36+  C853 4F 02 05 1E
+ 36+  C857 00 02 41 52
+ 37+  C85B 01 23 02 07              db 1,35,2,7,30,2,94,32,2,65,83,1,35,2,9,31
+ 37+  C85F 1E 02 5E 20
+ 37+  C863 02 41 53 01
+ 37+  C867 23 02 09 1F
+ 38+  C86B 00 01 41 02              db 0,1,65,2,87,65,1,5,0,2,65,87,0,1,3,2
+ 38+  C86F 57 41 01 05
+ 38+  C873 00 02 41 57
+ 38+  C877 00 01 03 02
+ 39+  C87B 3A 20 03 41              db 58,32,3,65,78,89,0,3,7,27,11,0,1,65,3,94
+ 39+  C87F 4E 59 00 03
+ 39+  C883 07 1B 0B 00
+ 39+  C887 01 41 03 5E
+ 40+  C88B 2B 23 01 09              db 43,35,1,9,2,58,35,4,65,76,76,89,0,3,5,25
+ 40+  C88F 02 3A 23 04
+ 40+  C893 41 4C 4C 59
+ 40+  C897 00 03 05 19
+ 41+  C89B 0B 01 20 02              db 11,1,32,2,65,76,1,35,2,5,25,0,5,65,71,65
+ 41+  C89F 41 4C 01 23
+ 41+  C8A3 02 05 19 00
+ 41+  C8A7 05 41 47 41
+ 42+  C8AB 49 4E 00 04              db 73,78,0,4,5,21,7,27,2,58,35,2,65,71,1,69
+ 42+  C8AF 05 15 07 1B
+ 42+  C8B3 02 3A 23 02
+ 42+  C8B7 41 47 01 45
+ 43+  C8BB 02 0A 17 00              db 2,10,23,0,1,65,4,94,43,58,35,1,1,2,58,32
+ 43+  C8BF 01 41 04 5E
+ 43+  C8C3 2B 3A 23 01
+ 43+  C8C7 01 02 3A 20
+ 44+  C8CB 01 41 03 5E              db 1,65,3,94,43,32,1,9,0,1,65,2,94,37,1,9
+ 44+  C8CF 2B 20 01 09
+ 44+  C8D3 00 01 41 02
+ 44+  C8D7 5E 25 01 09
+ 45+  C8DB 01 20 03 41              db 1,32,3,65,82,82,0,2,5,30,0,3,65,82,82,0
+ 45+  C8DF 52 52 00 02
+ 45+  C8E3 05 1E 00 03
+ 45+  C8E7 41 52 52 00
+ 46+  C8EB 02 01 1E 02              db 2,1,30,2,58,32,2,65,82,1,32,2,0,30,0,2
+ 46+  C8EF 3A 20 02 41
+ 46+  C8F3 52 01 20 02
+ 46+  C8F7 00 1E 00 02
+ 47+  C8FB 41 52 01 20              db 65,82,1,32,1,8,0,2,65,82,0,2,0,30,0,3
+ 47+  C8FF 01 08 00 02
+ 47+  C903 41 52 00 02
+ 47+  C907 00 1E 00 03
+ 48+  C90B 41 49 52 00              db 65,73,82,0,2,7,30,0,2,65,73,0,1,9,0,2
+ 48+  C90F 02 07 1E 00
+ 48+  C913 02 41 49 00
+ 48+  C917 01 09 00 02
+ 49+  C91B 41 59 00 01              db 65,89,0,1,9,0,2,65,85,0,1,3,2,58,35,2
+ 49+  C91F 09 00 02 41
+ 49+  C923 55 00 01 03
+ 49+  C927 02 3A 23 02
+ 50+  C92B 41 4C 01 20              db 65,76,1,32,2,5,25,2,58,35,3,65,76,83,1,32
+ 50+  C92F 02 05 19 02
+ 50+  C933 3A 23 03 41
+ 50+  C937 4C 53 01 20
+ 51+  C93B 03 05 19 27              db 3,5,25,39,0,3,65,76,75,0,2,3,24,0,2,65
+ 51+  C93F 00 03 41 4C
+ 51+  C943 4B 00 02 03
+ 51+  C947 18 00 02 41
+ 52+  C94B 4C 01 5E 02              db 76,1,94,2,3,25,2,58,32,4,65,66,76,69,0,4
+ 52+  C94F 03 19 02 3A
+ 52+  C953 20 04 41 42
+ 52+  C957 4C 45 00 04
+ 53+  C95B 09 10 05 19              db 9,16,5,25,0,4,65,66,76,69,0,4,5,16,5,25
+ 53+  C95F 00 04 41 42
+ 53+  C963 4C 45 00 04
+ 53+  C967 05 10 05 19
+ 54+  C96B 00 03 41 4E              db 0,3,65,78,71,1,43,3,9,27,23,0,1,65,0,1
+ 54+  C96F 47 01 2B 03
+ 54+  C973 09 1B 17 00
+ 54+  C977 01 41 00 01
+ 55+  C97B 01 FF 01 20              db 1,255,1,32,2,66,69,2,94,35,2,16,10,0,5,66
+ 55+  C97F 02 42 45 02
+ 55+  C983 5E 23 02 10
+ 55+  C987 0A 00 05 42
+ 56+  C98B 45 49 4E 47              db 69,73,78,71,0,4,16,11,10,28,1,32,4,66,79,84
+ 56+  C98F 00 04 10 0B
+ 56+  C993 0A 1C 01 20
+ 56+  C997 04 42 4F 54
+ 57+  C99B 48 01 20 03              db 72,1,32,3,16,12,34,1,32,3,66,85,83,1,35,3
+ 57+  C99F 10 0C 22 01
+ 57+  C9A3 20 03 42 55
+ 57+  C9A7 53 01 23 03
+ 58+  C9AB 10 0A 27 00              db 16,10,39,0,4,66,85,73,76,0,3,16,10,25,0,1
+ 58+  C9AF 04 42 55 49
+ 58+  C9B3 4C 00 03 10
+ 58+  C9B7 0A 19 00 01
+ 59+  C9BB 42 00 01 10              db 66,0,1,16,255,1,32,2,67,72,1,94,1,24,2,69
+ 59+  C9BF FF 01 20 02
+ 59+  C9C3 43 48 01 5E
+ 59+  C9C7 01 18 02 45
+ 60+  C9CB 5E 02 43 48              db 94,2,67,72,0,1,24,0,2,67,72,0,1,17,2,83
+ 60+  C9CF 00 01 18 00
+ 60+  C9D3 02 43 48 00
+ 60+  C9D7 01 11 02 53
+ 61+  C9DB 20 02 43 49              db 32,2,67,73,1,35,2,31,6,0,2,67,73,1,65,1
+ 61+  C9DF 01 23 02 1F
+ 61+  C9E3 06 00 02 43
+ 61+  C9E7 49 01 41 01
+ 62+  C9EB 20 00 02 43              db 32,0,2,67,73,1,79,1,32,0,2,67,73,2,69,78
+ 62+  C9EF 49 01 4F 01
+ 62+  C9F3 20 00 02 43
+ 62+  C9F7 49 02 45 4E
+ 63+  C9FB 01 20 00 01              db 1,32,0,1,67,1,43,1,31,0,2,67,75,0,1,24
+ 63+  C9FF 43 01 2B 01
+ 63+  CA03 1F 00 02 43
+ 63+  CA07 4B 00 01 18
+ 64+  CA0B 00 03 43 4F              db 0,3,67,79,77,1,37,3,24,2,26,0,1,67,0,1
+ 64+  CA0F 4D 01 25 03
+ 64+  CA13 18 02 1A 00
+ 64+  CA17 01 43 00 01
+ 65+  CA1B 18 FF 02 3A              db 24,255,2,58,35,3,68,69,68,1,32,3,18,10,18,2
+ 65+  CA1F 23 03 44 45
+ 65+  CA23 44 01 20 03
+ 65+  CA27 12 0A 12 02
+ 66+  CA2B 45 2E 01 44              db 69,46,1,68,1,32,1,18,4,69,58,94,35,1,68,1
+ 66+  CA2F 01 20 01 12
+ 66+  CA33 04 45 3A 5E
+ 66+  CA37 23 01 44 01
+ 67+  CA3B 20 01 21 01              db 32,1,33,1,32,2,68,69,2,94,35,2,18,10,1,32
+ 67+  CA3F 20 02 44 45
+ 67+  CA43 02 5E 23 02
+ 67+  CA47 12 0A 01 20
+ 68+  CA4B 02 44 4F 01              db 2,68,79,1,32,2,18,15,1,32,4,68,79,69,83,0
+ 68+  CA4F 20 02 12 0F
+ 68+  CA53 01 20 04 44
+ 68+  CA57 4F 45 53 00
+ 69+  CA5B 03 12 02 27              db 3,18,2,39,1,32,5,68,79,73,78,71,0,4,18,15
+ 69+  CA5F 01 20 05 44
+ 69+  CA63 4F 49 4E 47
+ 69+  CA67 00 04 12 0F
+ 70+  CA6B 0A 1C 01 20              db 10,28,1,32,3,68,79,87,0,2,18,4,0,2,68,85
+ 70+  CA6F 03 44 4F 57
+ 70+  CA73 00 02 12 04
+ 70+  CA77 00 02 44 55
+ 71+  CA7B 01 41 02 17              db 1,65,2,23,15,0,1,68,0,1,18,255,2,58,35,1
+ 71+  CA7F 0F 00 01 44
+ 71+  CA83 00 01 12 FF
+ 71+  CA87 02 3A 23 01
+ 72+  CA8B 45 01 20 00              db 69,1,32,0,4,58,94,32,39,1,69,1,32,0,2,58
+ 72+  CA8F 04 3A 5E 20
+ 72+  CA93 27 01 45 01
+ 72+  CA97 20 00 02 3A
+ 73+  CA9B 20 01 45 01              db 32,1,69,1,32,1,11,1,35,2,69,68,1,32,1,18
+ 73+  CA9F 20 01 0B 01
+ 73+  CAA3 23 02 45 44
+ 73+  CAA7 01 20 01 12
+ 74+  CAAB 02 3A 23 01              db 2,58,35,1,69,2,68,32,0,0,2,69,86,2,69,82
+ 74+  CAAF 45 02 44 20
+ 74+  CAB3 00 00 02 45
+ 74+  CAB7 56 02 45 52
+ 75+  CABB 02 07 23 00              db 2,7,35,0,1,69,2,94,37,1,11,0,3,69,82,73
+ 75+  CABF 01 45 02 5E
+ 75+  CAC3 25 01 0B 00
+ 75+  CAC7 03 45 52 49
+ 76+  CACB 01 23 03 0B              db 1,35,3,11,30,11,0,3,69,82,73,0,3,7,30,10
+ 76+  CACF 1E 0B 00 03
+ 76+  CAD3 45 52 49 00
+ 76+  CAD7 03 07 1E 0A
+ 77+  CADB 02 3A 23 02              db 2,58,35,2,69,82,1,35,1,8,0,2,69,82,1,35
+ 77+  CADF 45 52 01 23
+ 77+  CAE3 01 08 00 02
+ 77+  CAE7 45 52 01 23
+ 78+  CAEB 02 07 1E 00              db 2,7,30,0,2,69,82,0,1,8,1,32,4,69,86,69
+ 78+  CAEF 02 45 52 00
+ 78+  CAF3 01 08 01 20
+ 78+  CAF7 04 45 56 45
+ 79+  CAFB 4E 00 04 0B              db 78,0,4,11,35,7,27,2,58,35,1,69,1,87,0,1
+ 79+  CAFF 23 07 1B 02
+ 79+  CB03 3A 23 01 45
+ 79+  CB07 01 57 00 01
+ 80+  CB0B 40 02 45 57              db 64,2,69,87,0,1,15,0,2,69,87,0,2,38,15,0
+ 80+  CB0F 00 01 0F 00
+ 80+  CB13 02 45 57 00
+ 80+  CB17 02 26 0F 00
+ 81+  CB1B 01 45 01 4F              db 1,69,1,79,1,11,3,38,58,35,2,69,83,1,32,2
+ 81+  CB1F 01 0B 03 26
+ 81+  CB23 3A 23 02 45
+ 81+  CB27 53 01 20 02
+ 82+  CB2B 0A 27 02 3A              db 10,39,2,58,35,1,69,2,83,32,0,2,58,35,3,69
+ 82+  CB2F 23 01 45 02
+ 82+  CB33 53 20 00 02
+ 82+  CB37 3A 23 03 45
+ 83+  CB3B 4C 59 01 20              db 76,89,1,32,2,25,11,2,58,35,5,69,77,69,78,84
+ 83+  CB3F 02 19 0B 02
+ 83+  CB43 3A 23 05 45
+ 83+  CB47 4D 45 4E 54
+ 84+  CB4B 00 04 1A 07              db 0,4,26,7,27,33,0,4,69,70,85,76,0,3,20,14
+ 84+  CB4F 1B 21 00 04
+ 84+  CB53 45 46 55 4C
+ 84+  CB57 00 03 14 0E
+ 85+  CB5B 19 00 02 45              db 25,0,2,69,69,0,1,11,0,4,69,65,82,78,0,2
+ 85+  CB5F 45 00 01 0B
+ 85+  CB63 00 04 45 41
+ 85+  CB67 52 4E 00 02
+ 86+  CB6B 08 1B 01 20              db 8,27,1,32,3,69,65,82,1,94,1,8,0,3,69,65
+ 86+  CB6F 03 45 41 52
+ 86+  CB73 01 5E 01 08
+ 86+  CB77 00 03 45 41
+ 87+  CB7B 44 00 02 07              db 68,0,2,7,18,2,58,35,2,69,65,1,32,2,11,5
+ 87+  CB7F 12 02 3A 23
+ 87+  CB83 02 45 41 01
+ 87+  CB87 20 02 0B 05
+ 88+  CB8B 00 02 45 41              db 0,2,69,65,2,83,85,1,7,0,2,69,65,0,1,11
+ 88+  CB8F 02 53 55 01
+ 88+  CB93 07 00 02 45
+ 88+  CB97 41 00 01 0B
+ 89+  CB9B 00 04 45 49              db 0,4,69,73,71,72,0,1,9,0,2,69,73,0,1,11
+ 89+  CB9F 47 48 00 01
+ 89+  CBA3 09 00 02 45
+ 89+  CBA7 49 00 01 0B
+ 90+  CBAB 01 20 03 45              db 1,32,3,69,89,69,0,1,6,0,2,69,89,0,1,11
+ 90+  CBAF 59 45 00 01
+ 90+  CBB3 06 00 02 45
+ 90+  CBB7 59 00 01 0B
+ 91+  CBBB 00 02 45 55              db 0,2,69,85,0,2,38,15,0,1,69,0,1,7,255,0
+ 91+  CBBF 00 02 26 0F
+ 91+  CBC3 00 01 45 00
+ 91+  CBC7 01 07 FF 00
+ 92+  CBCB 03 46 55 4C              db 3,70,85,76,0,3,20,14,25,0,1,70,0,1,20,255
+ 92+  CBCF 00 03 14 0E
+ 92+  CBD3 19 00 01 46
+ 92+  CBD7 00 01 14 FF
+ 93+  CBDB 00 03 47 49              db 0,3,71,73,86,0,3,21,10,35,1,32,1,71,2,73
+ 93+  CBDF 56 00 03 15
+ 93+  CBE3 0A 23 01 20
+ 93+  CBE7 01 47 02 49
+ 94+  CBEB 5E 01 15 00              db 94,1,21,0,2,71,69,1,84,2,21,7,2,85,83,4
+ 94+  CBEF 02 47 45 01
+ 94+  CBF3 54 02 15 07
+ 94+  CBF7 02 55 53 04
+ 95+  CBFB 47 47 45 53              db 71,71,69,83,0,4,21,23,7,31,0,2,71,71,0,1
+ 95+  CBFF 00 04 15 17
+ 95+  CC03 07 1F 00 02
+ 95+  CC07 47 47 00 01
+ 96+  CC0B 15 03 23 42              db 21,3,35,66,32,1,71,0,1,21,0,1,71,1,43,1
+ 96+  CC0F 20 01 47 00
+ 96+  CC13 01 15 00 01
+ 96+  CC17 47 01 2B 01
+ 97+  CC1B 17 00 05 47              db 23,0,5,71,82,69,65,84,0,4,21,30,9,33,1,35
+ 97+  CC1F 52 45 41 54
+ 97+  CC23 00 04 15 1E
+ 97+  CC27 09 21 01 23
+ 98+  CC2B 02 47 48 00              db 2,71,72,0,0,0,1,71,0,1,21,255,1,32,3,72
+ 98+  CC2F 00 00 01 47
+ 98+  CC33 00 01 15 FF
+ 98+  CC37 01 20 03 48
+ 99+  CC3B 41 56 00 03              db 65,86,0,3,22,1,35,1,32,4,72,69,82,69,0,3
+ 99+  CC3F 16 01 23 01
+ 99+  CC43 20 04 48 45
+ 99+  CC47 52 45 00 03
+100+  CC4B 16 0B 1E 01              db 22,11,30,1,32,4,72,79,85,82,0,2,4,8,0,3
+100+  CC4F 20 04 48 4F
+100+  CC53 55 52 00 02
+100+  CC57 04 08 00 03
+101+  CC5B 48 4F 57 00              db 72,79,87,0,2,22,4,0,1,72,1,35,1,22,0,1
+101+  CC5F 02 16 04 00
+101+  CC63 01 48 01 23
+101+  CC67 01 16 00 01
+102+  CC6B 48 00 00 FF              db 72,0,0,255,1,32,2,73,78,0,2,10,27,1,32,1
+102+  CC6F 01 20 02 49
+102+  CC73 4E 00 02 0A
+102+  CC77 1B 01 20 01
+103+  CC7B 49 01 20 01              db 73,1,32,1,6,0,2,73,78,1,68,2,6,27,0,3
+103+  CC7F 06 00 02 49
+103+  CC83 4E 01 44 02
+103+  CC87 06 1B 00 03
+104+  CC8B 49 45 52 00              db 73,69,82,0,2,11,8,3,82,58,35,3,73,69,68,1
+104+  CC8F 02 0B 08 03
+104+  CC93 52 3A 23 03
+104+  CC97 49 45 44 01
+105+  CC9B 20 02 0B 12              db 32,2,11,18,0,3,73,69,68,1,32,2,6,18,0,3
+105+  CC9F 00 03 49 45
+105+  CCA3 44 01 20 02
+105+  CCA7 06 12 00 03
+106+  CCAB 49 45 4E 00              db 73,69,78,0,3,11,7,27,0,2,73,69,1,84,2,6
+106+  CCAF 03 0B 07 1B
+106+  CCB3 00 02 49 45
+106+  CCB7 01 54 02 06
+107+  CCBB 07 02 3A 20              db 7,2,58,32,1,73,1,37,1,6,0,1,73,1,37,1
+107+  CCBF 01 49 01 25
+107+  CCC3 01 06 00 01
+107+  CCC7 49 01 25 01
+108+  CCCB 0B 00 02 49              db 11,0,2,73,69,0,1,11,0,1,73,4,94,43,58,35
+108+  CCCF 45 00 01 0B
+108+  CCD3 00 01 49 04
+108+  CCD7 5E 2B 3A 23
+109+  CCDB 01 0A 00 02              db 1,10,0,2,73,82,1,35,2,6,30,0,2,73,90,1
+109+  CCDF 49 52 01 23
+109+  CCE3 02 06 1E 00
+109+  CCE7 02 49 5A 01
+110+  CCEB 25 02 06 27              db 37,2,6,39,0,2,73,83,1,37,2,6,39,0,1,73
+110+  CCEF 00 02 49 53
+110+  CCF3 01 25 02 06
+110+  CCF7 27 00 01 49
+111+  CCFB 02 44 25 01              db 2,68,37,1,6,2,94,43,1,73,2,94,43,1,10,0
+111+  CCFF 06 02 5E 2B
+111+  CD03 01 49 02 5E
+111+  CD07 2B 01 0A 00
+112+  CD0B 01 49 02 54              db 1,73,2,84,37,1,6,3,58,94,35,1,73,2,94,43
+112+  CD0F 25 01 06 03
+112+  CD13 3A 5E 23 01
+112+  CD17 49 02 5E 2B
+113+  CD1B 01 0A 00 01              db 1,10,0,1,73,2,94,43,1,6,0,2,73,82,0,1
+113+  CD1F 49 02 5E 2B
+113+  CD23 01 06 00 02
+113+  CD27 49 52 00 01
+114+  CD2B 08 00 03 49              db 8,0,3,73,71,72,0,1,6,0,3,73,76,68,0,3
+114+  CD2F 47 48 00 01
+114+  CD33 06 00 03 49
+114+  CD37 4C 44 00 03
+115+  CD3B 06 19 12 00              db 6,25,18,0,3,73,71,78,1,32,2,6,27,0,3,73
+115+  CD3F 03 49 47 4E
+115+  CD43 01 20 02 06
+115+  CD47 1B 00 03 49
+116+  CD4B 47 4E 01 5E              db 71,78,1,94,2,6,27,0,3,73,71,78,1,37,2,6
+116+  CD4F 02 06 1B 00
+116+  CD53 03 49 47 4E
+116+  CD57 01 25 02 06
+117+  CD5B 1B 00 04 49              db 27,0,4,73,81,85,69,0,2,11,24,0,1,73,0,1
+117+  CD5F 51 55 45 00
+117+  CD63 02 0B 18 00
+117+  CD67 01 49 00 01
+118+  CD6B 0A FF 00 01              db 10,255,0,1,74,0,1,23,255,1,32,1,75,1,78,0
+118+  CD6F 4A 00 01 17
+118+  CD73 FF 01 20 01
+118+  CD77 4B 01 4E 00
+119+  CD7B 00 01 4B 00              db 0,1,75,0,1,24,255,0,2,76,79,2,67,35,2,25
+119+  CD7F 01 18 FF 00
+119+  CD83 02 4C 4F 02
+119+  CD87 43 23 02 19
+120+  CD8B 0C 01 4C 01              db 12,1,76,1,76,0,0,3,58,94,35,1,76,1,37,2
+120+  CD8F 4C 00 00 03
+120+  CD93 3A 5E 23 01
+120+  CD97 4C 01 25 02
+121+  CD9B 05 19 00 04              db 5,25,0,4,76,69,65,68,0,3,25,11,18,0,1,76
+121+  CD9F 4C 45 41 44
+121+  CDA3 00 03 19 0B
+121+  CDA7 12 00 01 4C
+122+  CDAB 00 01 19 FF              db 0,1,25,255,0,3,77,79,86,0,3,26,15,35,0,1
+122+  CDAF 00 03 4D 4F
+122+  CDB3 56 00 03 1A
+122+  CDB7 0F 23 00 01
+123+  CDBB 4D 00 01 1A              db 77,0,1,26,255,1,69,2,78,71,1,43,2,27,23,0
+123+  CDBF FF 01 45 02
+123+  CDC3 4E 47 01 2B
+123+  CDC7 02 1B 17 00
+124+  CDCB 02 4E 47 01              db 2,78,71,1,82,2,28,21,0,2,78,71,1,35,2,28
+124+  CDCF 52 02 1C 15
+124+  CDD3 00 02 4E 47
+124+  CDD7 01 23 02 1C
+125+  CDDB 15 00 03 4E              db 21,0,3,78,71,76,1,37,4,28,21,5,25,0,2,78
+125+  CDDF 47 4C 01 25
+125+  CDE3 04 1C 15 05
+125+  CDE7 19 00 02 4E
+126+  CDEB 47 00 01 1C              db 71,0,1,28,0,2,78,75,0,2,28,24,1,32,3,78
+126+  CDEF 00 02 4E 4B
+126+  CDF3 00 02 1C 18
+126+  CDF7 01 20 03 4E
+127+  CDFB 4F 57 01 20              db 79,87,1,32,2,27,4,0,1,78,0,1,27,255,0,2
+127+  CDFF 02 1B 04 00
+127+  CE03 01 4E 00 01
+127+  CE07 1B FF 00 02
+128+  CE0B 4F 46 01 20              db 79,70,1,32,2,5,35,0,6,79,82,79,85,71,72,0
+128+  CE0F 02 05 23 00
+128+  CE13 06 4F 52 4F
+128+  CE17 55 47 48 00
+129+  CE1B 02 08 0C 02              db 2,8,12,2,58,35,2,79,82,1,32,1,8,2,58,35
+129+  CE1F 3A 23 02 4F
+129+  CE23 52 01 20 01
+129+  CE27 08 02 3A 23
+130+  CE2B 03 4F 52 53              db 3,79,82,83,1,32,2,8,39,0,2,79,82,0,2,3
+130+  CE2F 01 20 02 08
+130+  CE33 27 00 02 4F
+130+  CE37 52 00 02 03
+131+  CE3B 1E 01 20 03              db 30,1,32,3,79,78,69,0,3,36,2,27,0,2,79,87
+131+  CE3F 4F 4E 45 00
+131+  CE43 03 24 02 1B
+131+  CE47 00 02 4F 57
+132+  CE4B 00 01 0C 01              db 0,1,12,1,32,4,79,86,69,82,0,3,12,35,8,0
+132+  CE4F 20 04 4F 56
+132+  CE53 45 52 00 03
+132+  CE57 0C 23 08 00
+133+  CE5B 02 4F 56 00              db 2,79,86,0,2,2,35,0,1,79,2,94,37,1,12,0
+133+  CE5F 02 02 23 00
+133+  CE63 01 4F 02 5E
+133+  CE67 25 01 0C 00
+134+  CE6B 01 4F 03 5E              db 1,79,3,94,69,78,1,12,0,1,79,3,94,73,35,1
+134+  CE6F 45 4E 01 0C
+134+  CE73 00 01 4F 03
+134+  CE77 5E 49 23 01
+135+  CE7B 0C 00 02 4F              db 12,0,2,79,76,1,68,2,12,25,0,5,79,85,71,72
+135+  CE7F 4C 01 44 02
+135+  CE83 0C 19 00 05
+135+  CE87 4F 55 47 48
+136+  CE8B 54 00 02 03              db 84,0,2,3,33,0,4,79,85,71,72,0,2,2,20,1
+136+  CE8F 21 00 04 4F
+136+  CE93 55 47 48 00
+136+  CE97 02 02 14 01
+137+  CE9B 20 02 4F 55              db 32,2,79,85,0,1,4,1,72,2,79,85,2,83,35,1
+137+  CE9F 00 01 04 01
+137+  CEA3 48 02 4F 55
+137+  CEA7 02 53 23 01
+138+  CEAB 04 00 03 4F              db 4,0,3,79,85,83,0,2,5,31,0,3,79,85,82,0
+138+  CEAF 55 53 00 02
+138+  CEB3 05 1F 00 03
+138+  CEB7 4F 55 52 00
+139+  CEBB 02 03 1E 00              db 2,3,30,0,4,79,85,76,68,0,2,14,18,1,94,2
+139+  CEBF 04 4F 55 4C
+139+  CEC3 44 00 02 0E
+139+  CEC7 12 01 5E 02
+140+  CECB 4F 55 02 5E              db 79,85,2,94,76,1,2,0,3,79,85,80,0,2,15,29
+140+  CECF 4C 01 02 00
+140+  CED3 03 4F 55 50
+140+  CED7 00 02 0F 1D
+141+  CEDB 00 02 4F 55              db 0,2,79,85,0,1,4,0,2,79,89,0,1,13,0,4
+141+  CEDF 00 01 04 00
+141+  CEE3 02 4F 59 00
+141+  CEE7 01 0D 00 04
+142+  CEEB 4F 49 4E 47              db 79,73,78,71,0,3,12,10,28,0,2,79,73,0,1,13
+142+  CEEF 00 03 0C 0A
+142+  CEF3 1C 00 02 4F
+142+  CEF7 49 00 01 0D
+143+  CEFB 00 03 4F 4F              db 0,3,79,79,82,0,2,3,30,0,3,79,79,75,0,2
+143+  CEFF 52 00 02 03
+143+  CF03 1E 00 03 4F
+143+  CF07 4F 4B 00 02
+144+  CF0B 0E 18 00 03              db 14,24,0,3,79,79,68,0,2,14,18,0,2,79,79,0
+144+  CF0F 4F 4F 44 00
+144+  CF13 02 0E 12 00
+144+  CF17 02 4F 4F 00
+145+  CF1B 01 0F 00 01              db 1,15,0,1,79,1,69,1,12,0,1,79,1,32,1,12
+145+  CF1F 4F 01 45 01
+145+  CF23 0C 00 01 4F
+145+  CF27 01 20 01 0C
+146+  CF2B 00 02 4F 41              db 0,2,79,65,0,1,12,1,32,4,79,78,76,89,0,4
+146+  CF2F 00 01 0C 01
+146+  CF33 20 04 4F 4E
+146+  CF37 4C 59 00 04
+147+  CF3B 0C 1B 19 0B              db 12,27,25,11,1,32,4,79,78,67,69,0,4,36,2,27
+147+  CF3F 01 20 04 4F
+147+  CF43 4E 43 45 00
+147+  CF47 04 24 02 1B
+148+  CF4B 1F 00 06 4F              db 31,0,6,79,78,32,39,32,84,0,3,12,27,33,1,67
+148+  CF4F 4E 20 27 20
+148+  CF53 54 00 03 0C
+148+  CF57 1B 21 01 43
+149+  CF5B 01 4F 01 4E              db 1,79,1,78,1,0,0,1,79,2,78,71,1,3,3,58
+149+  CF5F 01 00 00 01
+149+  CF63 4F 02 4E 47
+149+  CF67 01 03 03 3A
+150+  CF6B 5E 20 01 4F              db 94,32,1,79,1,78,1,2,1,73,2,79,78,0,2,5
+150+  CF6F 01 4E 01 02
+150+  CF73 01 49 02 4F
+150+  CF77 4E 00 02 05
+151+  CF7B 1B 02 3A 23              db 27,2,58,35,2,79,78,1,32,2,5,27,2,94,35,2
+151+  CF7F 02 4F 4E 01
+151+  CF83 20 02 05 1B
+151+  CF87 02 5E 23 02
+152+  CF8B 4F 4E 00 02              db 79,78,0,2,5,27,0,1,79,3,83,84,32,1,12,0
+152+  CF8F 05 1B 00 01
+152+  CF93 4F 03 53 54
+152+  CF97 20 01 0C 00
+153+  CF9B 02 4F 46 01              db 2,79,70,1,94,2,3,20,0,5,79,84,72,69,82,0
+153+  CF9F 5E 02 03 14
+153+  CFA3 00 05 4F 54
+153+  CFA7 48 45 52 00
+154+  CFAB 03 02 13 08              db 3,2,19,8,0,3,79,83,83,1,32,2,3,31,3,58
+154+  CFAF 00 03 4F 53
+154+  CFB3 53 01 20 02
+154+  CFB7 03 1F 03 3A
+155+  CFBB 5E 23 02 4F              db 94,35,2,79,77,0,2,2,26,0,1,79,0,1,0,255
+155+  CFBF 4D 00 02 02
+155+  CFC3 1A 00 01 4F
+155+  CFC7 00 01 00 FF
+156+  CFCB 00 02 50 48              db 0,2,80,72,0,1,20,0,4,80,69,79,80,0,3,29
+156+  CFCF 00 01 14 00
+156+  CFD3 04 50 45 4F
+156+  CFD7 50 00 03 1D
+157+  CFDB 0B 1D 00 03              db 11,29,0,3,80,79,87,0,2,29,4,0,3,80,85,84
+157+  CFDF 50 4F 57 00
+157+  CFE3 02 1D 04 00
+157+  CFE7 03 50 55 54
+158+  CFEB 01 20 03 1D              db 1,32,3,29,14,33,0,1,80,0,1,29,255,0,4,81
+158+  CFEF 0E 21 00 01
+158+  CFF3 50 00 01 1D
+158+  CFF7 FF 00 04 51
+159+  CFFB 55 41 52 00              db 85,65,82,0,4,24,36,3,30,0,2,81,85,0,2,24
+159+  CFFF 04 18 24 03
+159+  D003 1E 00 02 51
+159+  D007 55 00 02 18
+160+  D00B 24 00 01 51              db 36,0,1,81,0,1,24,255,1,32,2,82,69,2,94,35
+160+  D00F 00 01 18 FF
+160+  D013 01 20 02 52
+160+  D017 45 02 5E 23
+161+  D01B 02 1E 0B 00              db 2,30,11,0,1,82,0,1,30,255,0,2,83,72,0,1
+161+  D01F 01 52 00 01
+161+  D023 1E FF 00 02
+161+  D027 53 48 00 01
+162+  D02B 20 01 23 04              db 32,1,35,4,83,73,79,78,0,3,40,5,27,0,4,83
+162+  D02F 53 49 4F 4E
+162+  D033 00 03 28 05
+162+  D037 1B 00 04 53
+163+  D03B 4F 4D 45 00              db 79,77,69,0,3,31,2,26,1,35,3,83,85,82,1,35
+163+  D03F 03 1F 02 1A
+163+  D043 01 23 03 53
+163+  D047 55 52 01 23
+164+  D04B 02 28 08 00              db 2,40,8,0,3,83,85,82,1,35,2,32,8,1,35,2
+164+  D04F 03 53 55 52
+164+  D053 01 23 02 20
+164+  D057 08 01 23 02
+165+  D05B 53 55 01 23              db 83,85,1,35,2,40,15,1,35,3,83,83,85,1,35,2
+165+  D05F 02 28 0F 01
+165+  D063 23 03 53 53
+165+  D067 55 01 23 02
+166+  D06B 20 0F 01 23              db 32,15,1,35,3,83,69,68,1,32,2,39,18,1,35,1
+166+  D06F 03 53 45 44
+166+  D073 01 20 02 27
+166+  D077 12 01 23 01
+167+  D07B 53 01 23 01              db 83,1,35,1,39,0,4,83,65,73,68,0,3,31,7,18
+167+  D07F 27 00 04 53
+167+  D083 41 49 44 00
+167+  D087 03 1F 07 12
+168+  D08B 01 5E 04 53              db 1,94,4,83,73,79,78,0,3,32,5,27,0,1,83,1
+168+  D08F 49 4F 4E 00
+168+  D093 03 20 05 1B
+168+  D097 00 01 53 01
+169+  D09B 53 00 01 2E              db 83,0,1,46,1,83,1,32,1,39,4,69,46,58,35,1
+169+  D09F 01 53 01 20
+169+  D0A3 01 27 04 45
+169+  D0A7 2E 3A 23 01
+170+  D0AB 53 01 20 01              db 83,1,32,1,39,5,35,35,58,94,35,1,83,1,32,1
+170+  D0AF 27 05 23 23
+170+  D0B3 3A 5E 23 01
+170+  D0B7 53 01 20 01
+171+  D0BB 27 04 23 3A              db 39,4,35,58,94,35,1,83,1,32,1,31,1,85,1,83
+171+  D0BF 5E 23 01 53
+171+  D0C3 01 20 01 1F
+171+  D0C7 01 55 01 53
+172+  D0CB 01 20 01 1F              db 1,32,1,31,3,35,58,32,1,83,1,32,1,39,1,32
+172+  D0CF 03 23 3A 20
+172+  D0D3 01 53 01 20
+172+  D0D7 01 27 01 20
+173+  D0DB 03 53 43 48              db 3,83,67,72,0,2,31,24,0,1,83,2,67,43,0,1
+173+  D0DF 00 02 1F 18
+173+  D0E3 00 01 53 02
+173+  D0E7 43 2B 00 01
+174+  D0EB 23 02 53 4D              db 35,2,83,77,0,2,39,26,1,35,2,83,78,2,32,39
+174+  D0EF 00 02 27 1A
+174+  D0F3 01 23 02 53
+174+  D0F7 4E 02 20 27
+175+  D0FB 03 27 05 1B              db 3,39,5,27,0,1,83,0,1,31,255,1,32,3,84,72
+175+  D0FF 00 01 53 00
+175+  D103 01 1F FF 01
+175+  D107 20 03 54 48
+176+  D10B 45 01 20 02              db 69,1,32,2,19,5,0,2,84,79,1,32,2,33,15,0
+176+  D10F 13 05 00 02
+176+  D113 54 4F 01 20
+176+  D117 02 21 0F 00
+177+  D11B 04 54 48 41              db 4,84,72,65,84,1,32,3,19,1,33,1,32,4,84,72
+177+  D11F 54 01 20 03
+177+  D123 13 01 21 01
+177+  D127 20 04 54 48
+178+  D12B 49 53 01 20              db 73,83,1,32,3,19,10,31,1,32,4,84,72,69,89,0
+178+  D12F 03 13 0A 1F
+178+  D133 01 20 04 54
+178+  D137 48 45 59 00
+179+  D13B 02 13 09 01              db 2,19,9,1,32,5,84,72,69,82,69,0,3,19,7,30
+179+  D13F 20 05 54 48
+179+  D143 45 52 45 00
+179+  D147 03 13 07 1E
+180+  D14B 00 04 54 48              db 0,4,84,72,69,82,0,2,19,8,0,5,84,72,69,73
+180+  D14F 45 52 00 02
+180+  D153 13 08 00 05
+180+  D157 54 48 45 49
+181+  D15B 52 00 03 13              db 82,0,3,19,7,30,1,32,4,84,72,65,78,1,32,3
+181+  D15F 07 1E 01 20
+181+  D163 04 54 48 41
+181+  D167 4E 01 20 03
+182+  D16B 13 01 1B 01              db 19,1,27,1,32,4,84,72,69,77,1,32,3,19,7,26
+182+  D16F 20 04 54 48
+182+  D173 45 4D 01 20
+182+  D177 03 13 07 1A
+183+  D17B 00 05 54 48              db 0,5,84,72,69,83,69,1,32,3,19,11,39,1,32,4
+183+  D17F 45 53 45 01
+183+  D183 20 03 13 0B
+183+  D187 27 01 20 04
+184+  D18B 54 48 45 4E              db 84,72,69,78,0,3,19,7,27,0,7,84,72,82,79,85
+184+  D18F 00 03 13 07
+184+  D193 1B 00 07 54
+184+  D197 48 52 4F 55
+185+  D19B 47 48 00 03              db 71,72,0,3,34,30,15,0,5,84,72,79,83,69,0,3
+185+  D19F 22 1E 0F 00
+185+  D1A3 05 54 48 4F
+185+  D1A7 53 45 00 03
+186+  D1AB 13 0C 27 00              db 19,12,39,0,6,84,72,79,85,71,72,1,32,2,19,12
+186+  D1AF 06 54 48 4F
+186+  D1B3 55 47 48 01
+186+  D1B7 20 02 13 0C
+187+  D1BB 01 20 04 54              db 1,32,4,84,72,85,83,0,3,19,2,31,0,2,84,72
+187+  D1BF 48 55 53 00
+187+  D1C3 03 13 02 1F
+187+  D1C7 00 02 54 48
+188+  D1CB 00 01 22 02              db 0,1,34,2,58,35,3,84,69,68,1,32,3,33,10,18
+188+  D1CF 3A 23 03 54
+188+  D1D3 45 44 01 20
+188+  D1D7 03 21 0A 12
+189+  D1DB 01 53 02 54              db 1,83,2,84,73,2,35,78,1,17,0,2,84,73,1,79
+189+  D1DF 49 02 23 4E
+189+  D1E3 01 11 00 02
+189+  D1E7 54 49 01 4F
+190+  D1EB 01 20 00 02              db 1,32,0,2,84,73,1,65,1,32,0,4,84,73,69,78
+190+  D1EF 54 49 01 41
+190+  D1F3 01 20 00 04
+190+  D1F7 54 49 45 4E
+191+  D1FB 00 03 20 05              db 0,3,32,5,27,0,3,84,85,82,1,35,2,17,8,0
+191+  D1FF 1B 00 03 54
+191+  D203 55 52 01 23
+191+  D207 02 11 08 00
+192+  D20B 02 54 55 01              db 2,84,85,1,65,2,17,15,1,32,3,84,87,79,0,2
+192+  D20F 41 02 11 0F
+192+  D213 01 20 03 54
+192+  D217 57 4F 00 02
+193+  D21B 21 0F 00 01              db 33,15,0,1,84,0,1,33,255,1,32,2,85,78,1,73
+193+  D21F 54 00 01 21
+193+  D223 FF 01 20 02
+193+  D227 55 4E 01 49
+194+  D22B 03 26 0F 1B              db 3,38,15,27,1,32,2,85,78,0,2,2,27,1,32,4
+194+  D22F 01 20 02 55
+194+  D233 4E 00 02 02
+194+  D237 1B 01 20 04
+195+  D23B 55 50 4F 4E              db 85,80,79,78,0,4,5,29,3,27,1,64,2,85,82,1
+195+  D23F 00 04 05 1D
+195+  D243 03 1B 01 40
+195+  D247 02 55 52 01
+196+  D24B 23 02 0E 1E              db 35,2,14,30,0,2,85,82,1,35,3,38,14,30,0,2
+196+  D24F 00 02 55 52
+196+  D253 01 23 03 26
+196+  D257 0E 1E 00 02
+197+  D25B 55 52 00 01              db 85,82,0,1,8,0,1,85,2,94,32,1,2,0,1,85
+197+  D25F 08 00 01 55
+197+  D263 02 5E 20 01
+197+  D267 02 00 01 55
+198+  D26B 02 5E 5E 01              db 2,94,94,1,2,0,2,85,89,0,1,6,2,71,32,1
+198+  D26F 02 00 02 55
+198+  D273 59 00 01 06
+198+  D277 02 47 20 01
+199+  D27B 55 01 23 00              db 85,1,35,0,1,71,1,85,1,37,0,1,71,1,85,1
+199+  D27F 01 47 01 55
+199+  D283 01 25 00 01
+199+  D287 47 01 55 01
+200+  D28B 23 01 24 02              db 35,1,36,2,78,35,1,85,0,2,38,15,1,64,1,85
+200+  D28F 4E 23 01 55
+200+  D293 00 02 26 0F
+200+  D297 01 40 01 55
+201+  D29B 00 01 0F 00              db 0,1,15,0,1,85,0,2,38,15,255,0,4,86,73,69
+201+  D29F 01 55 00 02
+201+  D2A3 26 0F FF 00
+201+  D2A7 04 56 49 45
+202+  D2AB 57 00 03 23              db 87,0,3,35,38,15,0,1,86,0,1,35,255,1,32,4
+202+  D2AF 26 0F 00 01
+202+  D2B3 56 00 01 23
+202+  D2B7 FF 01 20 04
+203+  D2BB 57 45 52 45              db 87,69,82,69,0,2,36,8,0,2,87,65,1,83,2,36
+203+  D2BF 00 02 24 08
+203+  D2C3 00 02 57 41
+203+  D2C7 01 53 02 24
+204+  D2CB 00 00 02 57              db 0,0,2,87,65,1,84,2,36,0,0,5,87,72,69,82
+204+  D2CF 41 01 54 02
+204+  D2D3 24 00 00 05
+204+  D2D7 57 48 45 52
+205+  D2DB 45 00 03 25              db 69,0,3,37,7,30,0,4,87,72,65,84,0,3,37,0
+205+  D2DF 07 1E 00 04
+205+  D2E3 57 48 41 54
+205+  D2E7 00 03 25 00
+206+  D2EB 21 00 04 57              db 33,0,4,87,72,79,76,0,3,22,12,25,0,3,87,72
+206+  D2EF 48 4F 4C 00
+206+  D2F3 03 16 0C 19
+206+  D2F7 00 03 57 48
+207+  D2FB 4F 00 02 16              db 79,0,2,22,15,0,2,87,72,0,1,37,0,3,87,65
+207+  D2FF 0F 00 02 57
+207+  D303 48 00 01 25
+207+  D307 00 03 57 41
+208+  D30B 52 00 03 24              db 82,0,3,36,3,30,0,3,87,79,82,1,94,2,36,8
+208+  D30F 03 1E 00 03
+208+  D313 57 4F 52 01
+208+  D317 5E 02 24 08
+209+  D31B 00 02 57 52              db 0,2,87,82,0,1,30,0,1,87,0,1,36,255,0,1
+209+  D31F 00 01 1E 00
+209+  D323 01 57 00 01
+209+  D327 24 FF 00 01
+210+  D32B 58 00 02 18              db 88,0,2,24,31,255,0,5,89,79,85,78,71,0,3,38
+210+  D32F 1F FF 00 05
+210+  D333 59 4F 55 4E
+210+  D337 47 00 03 26
+211+  D33B 02 1C 01 20              db 2,28,1,32,3,89,79,85,0,2,38,15,1,32,3,89
+211+  D33F 03 59 4F 55
+211+  D343 00 02 26 0F
+211+  D347 01 20 03 59
+212+  D34B 45 53 00 03              db 69,83,0,3,38,7,31,1,32,1,89,0,1,38,3,58
+212+  D34F 26 07 1F 01
+212+  D353 20 01 59 00
+212+  D357 01 26 03 3A
+213+  D35B 5E 23 01 59              db 94,35,1,89,1,32,1,11,3,58,94,35,1,89,1,73
+213+  D35F 01 20 01 0B
+213+  D363 03 3A 5E 23
+213+  D367 01 59 01 49
+214+  D36B 01 0B 02 3A              db 1,11,2,58,32,1,89,1,32,1,6,2,58,32,1,89
+214+  D36F 20 01 59 01
+214+  D373 20 01 06 02
+214+  D377 3A 20 01 59
+215+  D37B 01 23 01 06              db 1,35,1,6,2,58,32,1,89,4,94,43,58,35,1,10
+215+  D37F 02 3A 20 01
+215+  D383 59 04 5E 2B
+215+  D387 3A 23 01 0A
+216+  D38B 02 3A 20 01              db 2,58,32,1,89,2,94,35,1,6,0,1,89,0,1,10
+216+  D38F 59 02 5E 23
+216+  D393 01 06 00 01
+216+  D397 59 00 01 0A
+217+  D39B FF 00 01 5A              db 255,0,1,90,0,1,39,255,0,1,32,1,39,0,0,3
+217+  D39F 00 01 27 FF
+217+  D3A3 00 01 20 01
+217+  D3A7 27 00 00 03
+218+  D3AB 20 2D 20 00              db 32,45,32,0,0,0,1,32,0,1,41,0,1,45,0,1
+218+  D3AF 00 00 01 20
+218+  D3B3 00 01 29 00
+218+  D3B7 01 2D 00 01
+219+  D3BB 29 02 20 2E              db 41,2,32,46,3,39,32,83,0,1,39,5,32,69,46,58
+219+  D3BF 03 27 20 53
+219+  D3C3 00 01 27 05
+219+  D3C7 20 45 2E 3A
+220+  D3CB 23 03 27 20              db 35,3,39,32,83,0,1,39,2,32,35,3,39,32,83,0
+220+  D3CF 53 00 01 27
+220+  D3D3 02 20 23 03
+220+  D3D7 27 20 53 00
+221+  D3DB 01 27 00 02              db 1,39,0,2,39,32,0,0,0,1,44,0,1,42,0,1
+221+  D3DF 27 20 00 00
+221+  D3E3 00 01 2C 00
+221+  D3E7 01 2A 00 01
+222+  D3EB 2E 00 01 2B              db 46,0,1,43,0,1,63,0,1,44,0,1,48,0,4,39
+222+  D3EF 00 01 3F 00
+222+  D3F3 01 2C 00 01
+222+  D3F7 30 00 04 27
+223+  D3FB 0A 1E 0C 00              db 10,30,12,0,1,49,0,3,36,2,27,0,1,50,0,2
+223+  D3FF 01 31 00 03
+223+  D403 24 02 1B 00
+223+  D407 01 32 00 02
+224+  D40B 21 0F 00 01              db 33,15,0,1,51,0,3,34,30,11,0,1,52,0,3,20
+224+  D40F 33 00 03 22
+224+  D413 1E 0B 00 01
+224+  D417 34 00 03 14
+225+  D41B 0C 1E 00 01              db 12,30,0,1,53,0,3,20,6,35,0,1,54,0,4,31
+225+  D41F 35 00 03 14
+225+  D423 06 23 00 01
+225+  D427 36 00 04 1F
+226+  D42B 0A 18 1F 00              db 10,24,31,0,1,55,0,5,31,7,35,5,27,0,1,56
+226+  D42F 01 37 00 05
+226+  D433 1F 07 23 05
+226+  D437 1B 00 01 38
+227+  D43B 00 02 09 21              db 0,2,9,33,0,1,57,0,3,27,6,27,255
+227+  D43F 00 01 39 00
+227+  D443 03 1B 06 1B
+227+  D447 FF
+228+  D448
+# file closed: rules.inc
+436   D448
+437   D448              ; the RAM part (src/v3cpc.asm, assembled for &8700)
+438   D448              ram_part:
+439   D448                          ifdef   C4ONLY
+440   D448 ~                        incbin  "../build/gen/v3cpc_c4.bin"
+441   D448                          else
+442   D448                          ifdef   DIAG
+443   D448 ~                        incbin  "../build/gen/v3cpc_diag.bin"
+444   D448                          else
+445   D448                          incbin  "../build/gen/v3cpc.bin"
+446   D9AF                          endif
+447   D9AF                          endif
+448   D9AF              ram_end:
+449   D9AF                          assert  ram_end - ram_part <= VARS - BLOCK
+450   D9AF              rom_end:
+451   D9AF                          assert  rom_end <= #10000
+452   D9AF 00 00 00...              ds      #10000 - $
+453   0000                          ifdef   C4ONLY
+454   0000 ~                        savebin "../build/test/SPEECH3_C4ONLY.ROM", #C000, #4000
+455   0000                          else
+456   0000                          ifdef   DIAG
+457   0000 ~                        savebin "../build/test/SPEECH3_DIAG.ROM", #C000, #4000
+458   0000                          else
+459   0000                          savebin "../build/SPEECH3.ROM", #C000, #4000
+460   0000                          endif
+461   0000                          endif
+462   0000
+# file closed: speech3.asm
